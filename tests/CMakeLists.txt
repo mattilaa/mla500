@@ -1,7 +1,7 @@
 # Unit tests (#[test] functions). ctest compiles and runs each in its own directory.
 # -O0 compiles several times faster and checks narrow_cast; the vectors below cover the
 # optimized build.
-foreach(name bus_tests blitter_tests chip_tests cpu_tests display_tests pacing_tests screen_tests)
+foreach(name bus_tests blitter_tests chip_tests cpu_tests display_tests floppy_tests pacing_tests screen_tests)
     set(workdir "${CMAKE_BINARY_DIR}/run/${name}")
     file(MAKE_DIRECTORY "${workdir}")
     set(flags)
@@ -20,6 +20,10 @@ set_tests_properties(screen_tests PROPERTIES SKIP_REGULAR_EXPRESSION "no GPU")
 add_test(NAME cli_bad_filter COMMAND "${CMAKE_BINARY_DIR}/mla500" --demo --glow 101)
 set_tests_properties(cli_bad_filter PROPERTIES LABELS unit
     PASS_REGULAR_EXPRESSION "--glow must be a whole number from 0 to 100")
+# Any file that is not 901120 bytes long.
+add_test(NAME cli_bad_disk COMMAND "${CMAKE_BINARY_DIR}/mla500" --demo --df0 "${CMAKE_CURRENT_LIST_FILE}")
+set_tests_properties(cli_bad_disk PROPERTIES LABELS unit
+    PASS_REGULAR_EXPRESSION "not an 880 KB ADF disk image")
 add_test(NAME cli_version COMMAND "${CMAKE_BINARY_DIR}/mla500" --version)
 set_tests_properties(cli_version PROPERTIES LABELS unit PASS_REGULAR_EXPRESSION "^mla500 ${PROJECT_VERSION}\n")
 

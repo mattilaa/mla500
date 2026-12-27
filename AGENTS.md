@@ -17,4 +17,6 @@ Amiga 500 emulator for macOS on Apple Silicon, written in mlang and built with C
   and custom chip timing depend on it.
 - Put frequently called helpers in `impl` blocks. mlang 0.4.8 gives every free `fn` an
   exception frame (`malloc` and `setjmp`), which made the emulator about ten times slower.
+- Keep large arrays out of structs: `Custom` and `Bus` are passed around by value, and mlang 0.4.8
+  took minutes to compile a 6250-word one. Allocate a buffer with `alloc_bytes` instead.
 - Never commit Kickstart ROMs or other copyrighted Amiga software.
