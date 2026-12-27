@@ -21,6 +21,10 @@ use audio::sound::*;
 pub struct Machine {
     var cpu: Cpu;
     var paused: bool;
+    // 60 frames a second instead of the original 50.
+    var fast: bool;
+    // Then keep the pitch of the sound, although samples no longer fit the music.
+    var true_pitch: bool;
     var sound: Sound;
     var server: Socket;
     var caller: Socket;

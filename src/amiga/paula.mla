@@ -46,6 +46,9 @@ pub struct Paula {
     var led: bool;
     // Paula clocks per colour clock and per frame of sound, times 65536.
     var pace: i64;
+    // Clocks in a sound frame in real time, and in the next one.
+    var real_clocks: i64;
+    var next_clocks: i64;
     var frame_clocks: i64;
     var frame_left: i64;
     // Finished frames in a ring of 8192, and how many there have been.
@@ -70,7 +73,9 @@ impl Paula {
 
     /// @brief Set the number of sound frames per second.
     pub fn set_rate(self: &mut Self, rate: f64) -> void {
-        self.frame_clocks = i64(Paula::clock_rate() / rate * 65536.0);
+        self.real_clocks = i64(Paula::clock_rate() / rate * 65536.0);
+        self.next_clocks = self.real_clocks;
+        self.frame_clocks = self.real_clocks;
         self.frame_left = self.frame_clocks;
     }
 
@@ -262,7 +267,16 @@ impl Paula {
             self.frames[at + 4] = self.led ? f32(1.0) : f32(0.0);
         }
         self.made += 1;
+        self.frame_clocks = self.next_clocks;
         self.frame_left = self.frame_clocks;
+    }
+
+    /// @brief The machine takes `share` of its original time for everything. The sound either
+    /// goes along, faster and higher, so that samples stay in step with the program that
+    /// starts them, or keeps its true pitch.
+    pub fn set_speed(self: &mut Self, share: f64, true_pitch: bool) -> void {
+        self.pace = true_pitch ? i64(65536.0 * share) : 65536;
+        self.next_clocks = true_pitch ? self.real_clocks : i64(f64(self.real_clocks) / share);
     }
 
     /// @brief Play for `clocks` colour clocks. `pending` is INTREQ. Returns interrupts to

@@ -148,9 +148,9 @@ impl Machine {
             let motors: i64 = self.cpu.bus.custom.disk.motors();
             let disks: i64 = self.cpu.bus.custom.disk.disks();
             self.sound.drives.watch(motors, disks, self.cpu.bus.custom.disk.changes());
-            let pace: i64 = self.sound.feed(self.cpu.bus.custom.paula.frames, self.cpu.bus.custom.paula.made,
+            let share: f64 = self.sound.feed(self.cpu.bus.custom.paula.frames, self.cpu.bus.custom.paula.made,
                 self.cpu.bus.custom.disk.steps, self.cpu.bus.custom.disk.step_count, speed);
-            self.cpu.bus.custom.paula.pace = pace;
+            self.cpu.bus.custom.paula.set_speed(share, self.true_pitch);
             busy += monotonic_ns() - begin;
             if k < slices {
                 screen.wait_until(start + (finish - start) * k / slices);
@@ -161,15 +161,18 @@ impl Machine {
         return busy;
     }
 
-    pub fn play(self: &mut Self, look: Look, fullscreen: bool, headless: bool, lock: bool, stats: bool) -> i32 {
+    pub fn play(self: &mut Self, look: Look, fullscreen: bool, headless: bool, stats: bool) -> i32 {
         var screen: Screen {};
+        screen.fast = self.fast;
         let problem: str8 = headless ? screen.open_offscreen(look, 750, 576) : screen.open_window(look, fullscreen);
         if len(problem) > 0 {
             eprintln!("error: {}", problem);
             return 1;
         }
         self.cpu.bus.custom.paula.set_rate(self.sound.rate);
-        var pacer: Pacer = Pacer::new(screen.refresh_rate(), lock);
+        var pacer: Pacer = Pacer::new(screen.refresh_rate(), self.fast);
+        var fast: bool = self.fast;
+        var looked: i64 = 0;
         // The frame being run, and the time kept free for drawing before a refresh.
         var goal: i64 = self.cpu.bus.custom.frames;
         var margin: i64 = 3000000;
@@ -183,6 +186,20 @@ impl Machine {
         while screen.open && !self.cpu.halted {
             self.take_input(&mut screen);
             self.take_commands(&mut screen);
+            // Another speed was chosen, or the display changed its refresh rate.
+            looked += 1;
+            if self.fast != fast || looked >= 30 {
+                looked = 0;
+                let rate: f64 = screen.refresh_rate();
+                let change: f64 = rate - pacer.reported;
+                if self.fast != fast || change > 0.5 || change < -0.5 {
+                    fast = self.fast;
+                    pacer = Pacer::new(rate, fast);
+                    margin = 3000000;
+                    mean = 1000000000.0 / pacer.refresh;
+                    goal = self.cpu.bus.custom.frames;
+                }
+            }
             let period: i64 = i64(1000000000.0 / pacer.refresh);
             if !self.paused {
                 let count: i64 = pacer.next();
@@ -202,7 +219,7 @@ impl Machine {
             var now: i64 = monotonic_ns();
             if screen.visible() {
                 let rate: f64 = pacer.refresh;
-                pacer.measure(now, lock);
+                pacer.measure(now, fast);
                 if pacer.refresh != rate {
                     margin = 3000000;
                     mean = 1000000000.0 / pacer.refresh;
@@ -212,12 +229,16 @@ impl Machine {
                     pacer.missed(missed);
                     // Start drawing earlier.
                     margin = margin < period ? margin + 250000 : margin;
+                } else if mean > f64(period) * 1.002 && margin < period * 3 / 4 {
+                    // In full screen some displays wait for the picture, so drawing late
+                    // slows them down a little each time.
+                    margin += 10000;
                 } else if margin > 3000000 {
                     margin -= 1000;
                 }
             } else {
                 // Presenting does not wait for a covered window.
-                pacer.measure(0, lock);
+                pacer.measure(0, fast);
                 screen.wait_until(last + period);
                 now = monotonic_ns();
             }

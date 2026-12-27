@@ -60,6 +60,7 @@ Picture
   set NAME VALUE             scanlines, curvature, mask, glow, softness, vignette,
                              brightness or mouse-speed
   fullscreen on|off
+  sync 50|60                 original speed, or 60 frames a second, 20% faster
   screenshot FILE            write a PNG file
 
 In a list of commands, wait SECONDS pauses the list.

@@ -59,7 +59,7 @@ impl Machine {
         let devices: fixedarray<str8, 3> = ["nothing", "mouse", "joystick"];
         text = format!("{}port1: {}\nport2: {}\n", text, devices[i64(self.cpu.bus.custom.input.devices[0])],
                        devices[i64(self.cpu.bus.custom.input.devices[1])]);
-        return format!("{}filter: {}\n", text, Look::filter_name(screen.look.filter));
+        return format!("{}sync: {}\nfilter: {}\n", text, self.fast ? "60" : "50", Look::filter_name(screen.look.filter));
     }
 
     fn disk_command(self: &mut Self, verb: str8, request: str8) -> str8 {
@@ -319,6 +319,15 @@ impl Machine {
         if same_text(verb, "set") {
             return screen.look.set(word(request, 1), word(request, 2)) ? "ok"
                 : "error: use set NAME VALUE with scanlines, curvature, mask, glow, softness, vignette, volume or stereo (0-100), brightness (50-200) or mouse-speed (10-400)";
+        }
+        if same_text(verb, "sync") {
+            let mode: i64 = sync_mode(word(request, 1));
+            if mode < 0 {
+                return "error: use sync 50 or sync 60";
+            }
+            self.fast = mode == 60;
+            screen.set_fast(self.fast);
+            return "ok";
         }
         if same_text(verb, "fullscreen") {
             if same_text(word(request, 1), "on") != screen.fullscreen {
