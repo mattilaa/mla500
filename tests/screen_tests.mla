@@ -190,6 +190,7 @@ fn next_code(input: &mut Input) -> i32 {
 fn test_window_events_reach_the_machine() -> void {
     var s: Screen = opened(look(0));
     var input: Input {};
+    input.power_on();
     if s.open {
         // Word 6 of a key event is the scancode, word 7 the letter, word 8 the modifiers.
         s.push_event(0x300u32, 6, 4u32, 0u32);
@@ -209,10 +210,10 @@ fn test_window_events_reach_the_machine() -> void {
         s.push_event(0x300u32, 6, 82u32, 0u32);
         s.push_event(0x300u32, 6, 230u32, 0u32);
         s.poll(&mut input);
-        expect_eq_i64(17, i64(input.stick & 31u32));
+        expect_eq_i64(17, i64(input.host_stick & 31u32));
         s.push_event(0x301u32, 6, 82u32, 0u32);
         s.poll(&mut input);
-        expect_eq_i64(16, i64(input.stick & 31u32));
+        expect_eq_i64(16, i64(input.host_stick & 31u32));
         // The first click captures the mouse, the second is passed on.
         s.push_event(0x401u32, 6, 0x0101u32, 0u32);
         s.push_event(0x402u32, 6, 0x0001u32, 0u32);

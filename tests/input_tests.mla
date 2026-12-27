@@ -36,7 +36,7 @@ fn test_joystick_directions() -> void {
     var b: Bus = Bus::amiga(false);
     var stick: u32 = 0u32;
     while stick < 16u32 {
-        b.custom.input.stick = stick;
+        b.custom.input.host_stick = stick;
         // Decoded the way games do it.
         let value: u32 = b.peek16(0xDFF00Cu32);
         let mixed: u32 = value ^ (value >> 1);
@@ -46,9 +46,36 @@ fn test_joystick_directions() -> void {
         same((stick >> 3) & 1u32, (value >> 1) & 1u32);
         stick += 1u32;
     }
-    b.custom.input.stick = 48u32;
+    b.custom.input.host_stick = 48u32;
     same(0x40u32, b.peek16(0xBFE000u32) & 0xC0u32);
     same(0x1500u32, b.peek16(0xDFF016u32));
+}
+
+#[test]
+fn test_ports_can_be_replugged() -> void {
+    var b: Bus = Bus::amiga(false);
+    b.custom.input.move_mouse(5, 7);
+    b.custom.input.mouse_left = true;
+    b.custom.input.host_stick = 24u32;
+    // Swap mouse and joystick: right and fire are now in port 1.
+    b.custom.input.devices[0] = 2u32;
+    b.custom.input.devices[1] = 1u32;
+    same(0x0003u32, b.peek16(0xDFF00Au32));
+    same(0x0705u32, b.peek16(0xDFF00Cu32));
+    same(0u32, b.peek16(0xBFE000u32) & 0xC0u32);
+    // Nothing plugged in.
+    b.custom.input.devices[0] = 0u32;
+    b.custom.input.devices[1] = 0u32;
+    same(0u32, b.peek16(0xDFF00Au32));
+    same(0u32, b.peek16(0xDFF00Cu32));
+    same(0xC0u32, b.peek16(0xBFE000u32) & 0xC0u32);
+    // Two joysticks: the host's is in port 2, remote control holds the other one.
+    b.custom.input.devices[0] = 2u32;
+    b.custom.input.devices[1] = 2u32;
+    b.custom.input.held_sticks[0] = 16u32;
+    same(0u32, b.peek16(0xDFF00Au32));
+    same(0x0003u32, b.peek16(0xDFF00Cu32));
+    same(0u32, b.peek16(0xBFE000u32) & 0xC0u32);
 }
 
 // Wait up to `lines` raster lines for a key. Returns its code, or -1.

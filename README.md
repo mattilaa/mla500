@@ -12,7 +12,8 @@ For macOS on Apple Silicon. Implemented so far:
 - blitter: copies, logic, shifts, fills and lines, sharing the bus with the CPU
 - sprites with attached pairs, priorities and collisions
 - mouse, keyboard, and a joystick from a game controller or the arrow keys
-- floppy drive DF0, reading 880 KB ADF images (write protected)
+- floppy drives DF0 to DF3, reading 880 KB ADF images (write protected)
+- `mla500cli`, which changes disks, plugs in joysticks and so on while the machine runs
 - a window locked to the display's refresh, with a tube TV filter
 
 There is no sound yet. Kickstart 1.3 boots AmigaDOS disks.
@@ -40,7 +41,9 @@ build/mla500 --help                 # all options
 ```
 
 Kickstart is copyrighted and not included: supply your own 256 KB or 512 KB image. Git
-ignores `roms/` and `adfs/`. To change the disk, drop an ADF file on the window.
+ignores `roms/` and `adfs/`. `--df1` to `--df3` connect external
+drives with a disk, and `--drives 2` connects an empty one. To change the disk in DF0, drop an ADF
+file on the window or use `mla500cli`.
 
 ### Keys, mouse and joystick
 
@@ -57,6 +60,28 @@ port 2. These combinations with the **left** Command key are for the emulator:
 
 Right Command is the right Amiga key, F11 the left Amiga key and F12 is Help. Other keys are in
 the same place as on the Amiga keyboard. `--mouse-speed` takes 10 to 400.
+
+### Remote control
+
+`mla500` listens for commands from `mla500cli`, which does what hands do to a real A500:
+
+```sh
+build/mla500cli status
+build/mla500cli insert df0 adfs/disk2.adf
+build/mla500cli eject df0
+build/mla500cli plug port1 joystick
+build/mla500cli unplug port1
+build/mla500cli joystick right fire      # held until: joystick release
+build/mla500cli type 'dir df0:\n'
+build/mla500cli key lamiga+m
+build/mla500cli reset
+build/mla500cli help                     # all commands
+```
+
+Without a command it reads commands from standard input, typed or from a script. The connection
+is a socket file that only your user can open, so nothing is reachable from the network.
+`--headless` runs `mla500` without a window. To run two at once, give each its own `--socket PATH`,
+for both programs.
 
 ### Motion
 
@@ -100,6 +125,8 @@ builds and tests every pull request and `main`.
   sprites; floppy drive; input devices
 - `src/m68k/`: 68000 state and exceptions, addressing modes, arithmetic, decoding
 - `src/video/`: window, Metal filter shader and frame pacing
+- `src/control/`: commands, and the socket between the two programs
+- `src/main.mla`, `src/emulator.mla`: `mla500` options and main loop; `src/cli.mla`: `mla500cli`
 - `src/demo.mla`: the built-in demo
 - `tests/`: unit tests, vector runner and benchmark
 - `subprojects/`: downloaded dependencies (not committed)

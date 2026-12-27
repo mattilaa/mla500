@@ -1,17 +1,24 @@
 /// \file input.mla
-/// \brief Mouse in port 1, joystick in port 2, and the keyboard's serial link to CIA-A.
+/// \brief Mouse and joystick ports, and the keyboard's serial link to CIA-A.
+
+mod amiga::sys;
+use amiga::sys::*;
 
 pub struct Input {
+    // What is plugged into port 1 and port 2: 0 nothing, 1 a mouse, 2 a joystick.
+    var devices: fixedarray<u32, 2>;
     // Mouse counters: they wrap at 256, and software looks at the differences.
     var mouse_x: u32;
     var mouse_y: u32;
     var mouse_left: bool;
     var mouse_right: bool;
     var mouse_middle: bool;
-    // Joystick: up 1, down 2, left 4, right 8, fire 16, second button 32.
-    var stick: u32;
+    // Joystick: up 1, down 2, left 4, right 8, fire 16, second button 32. The host's game
+    // controller or arrow keys, and what remote control holds in each port.
+    var host_stick: u32;
+    var held_sticks: fixedarray<u32, 2>;
     // Key codes waiting to be sent, with bit 7 set for a release.
-    var keys: fixedarray<u8, 64>;
+    var keys: ptr<u8>;
     var first: i64;
     var count: i64;
     // Raster lines until the next key may be sent.
@@ -20,29 +27,57 @@ pub struct Input {
 };
 
 impl Input {
+    pub fn power_on(self: &mut Self) -> void {
+        self.keys = alloc_bytes(4096);
+        self.devices[0] = 1u32;
+        self.devices[1] = 2u32;
+    }
+
+    // Joystick bits in port 0 or 1. The host's stick is in port 2 if a joystick is there.
+    fn stick(self: &Self, port: i64) -> u32 {
+        if self.devices[port] != 2u32 {
+            return 0u32;
+        }
+        let host: bool = port == 1 || self.devices[1] != 2u32;
+        return self.held_sticks[port] | (host ? self.host_stick : 0u32);
+    }
+
     /// @brief JOY0DAT (port 1) or JOY1DAT (port 2).
     pub fn port(self: &Self, second: bool) -> u32 {
-        if !second {
+        let index: i64 = second ? 1 : 0;
+        if self.devices[index] == 1u32 {
             return (self.mouse_y << 8) | self.mouse_x;
         }
         // The switches appear as counter bits: left and right directly, up and down as the
         // exclusive or of two bits.
-        let up: u32 = self.stick & 1u32;
-        let down: u32 = (self.stick >> 1) & 1u32;
-        let left: u32 = (self.stick >> 2) & 1u32;
-        let right: u32 = (self.stick >> 3) & 1u32;
+        let stick: u32 = self.stick(index);
+        let up: u32 = stick & 1u32;
+        let down: u32 = (stick >> 1) & 1u32;
+        let left: u32 = (stick >> 2) & 1u32;
+        let right: u32 = (stick >> 3) & 1u32;
         return (left << 9) | ((left ^ up) << 8) | (right << 1) | (right ^ down);
+    }
+
+    // Buttons in port 0 or 1: 1 left or fire, 2 right or second, 4 middle.
+    fn port_buttons(self: &Self, port: i64) -> u32 {
+        if self.devices[port] == 1u32 {
+            return (self.mouse_left ? 1u32 : 0u32) | (self.mouse_right ? 2u32 : 0u32)
+                | (self.mouse_middle ? 4u32 : 0u32);
+        }
+        return (self.stick(port) >> 4) & 3u32;
     }
 
     /// @brief POTGOR: the other buttons, active low.
     pub fn buttons(self: &Self) -> u32 {
-        return 0x5500u32 & ~((self.mouse_right ? 0x0400u32 : 0u32) | (self.mouse_middle ? 0x0100u32 : 0u32)
-            | ((self.stick & 32u32) << 9));
+        let one: u32 = self.port_buttons(0);
+        let two: u32 = self.port_buttons(1);
+        return 0x5500u32 & ~(((one & 2u32) << 9) | ((one & 4u32) << 6) | ((two & 2u32) << 13)
+            | ((two & 4u32) << 10));
     }
 
-    /// @brief CIA-A port A bits pulled low: left mouse button 6, joystick fire 7.
+    /// @brief CIA-A port A bits pulled low by the first button: port 1 bit 6, port 2 bit 7.
     pub fn pulled_low(self: &Self) -> u32 {
-        return (self.mouse_left ? 0x40u32 : 0u32) | ((self.stick & 16u32) << 3);
+        return ((self.port_buttons(0) & 1u32) << 6) | ((self.port_buttons(1) & 1u32) << 7);
     }
 
     pub fn move_mouse(self: &mut Self, dx: i64, dy: i64) -> void {
@@ -58,10 +93,18 @@ impl Input {
 
     /// @brief A key goes down or up. `code` is an Amiga raw key code (0-7F).
     pub fn key(self: &mut Self, code: u32, down: bool) -> void {
-        if self.count < 64 {
-            self.keys[(self.first + self.count) & 63] = u8(code | (down ? 0u32 : 0x80u32));
+        if self.count < 4096 {
+            unsafe {
+                self.keys[(self.first + self.count) & 4095] = u8(code | (down ? 0u32 : 0x80u32));
+            }
             self.count += 1;
         }
+    }
+
+    /// @brief Leave a gap of two frames before the next key. AmigaOS loses keys that come
+    /// much faster than anyone can type.
+    pub fn pause_keys(self: &mut Self) -> void {
+        self.key(0x7Fu32, true);
     }
 
     /// @brief Call once per raster line. Returns the serial byte to deliver, or -1.
@@ -73,9 +116,16 @@ impl Input {
         if self.count == 0 {
             return -1;
         }
-        let code: u32 = u32(self.keys[self.first]);
-        self.first = (self.first + 1) & 63;
+        var code: u32 = 0u32;
+        unsafe {
+            code = u32(self.keys[self.first]);
+        }
+        self.first = (self.first + 1) & 4095;
         self.count -= 1;
+        if code == 0x7Fu32 {
+            self.wait = 626;
+            return -1;
+        }
         // Without an answer the keyboard gives up after 143 ms.
         self.wait = 2234;
         self.handshake = true;

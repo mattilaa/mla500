@@ -36,9 +36,9 @@ fn machine() -> Bus {
             image[k] = u8(noise(k));
             k += 1;
         }
-        b.custom.disk.image = image;
+        b.custom.disk.drives[0].image = image;
     }
-    b.custom.disk.inserted = true;
+    b.custom.disk.drives[0].inserted = true;
     return b;
 }
 
@@ -68,18 +68,45 @@ fn test_drive_signals() -> void {
     same(0x24u32, status(&mut b));
     step(&mut b, 0xF5u32);
     same(0x34u32, status(&mut b));
-    same(1u32, b.custom.disk.cylinder);
+    same(1u32, b.custom.disk.drives[0].cylinder);
     step(&mut b, 0xF7u32);
-    same(0u32, b.custom.disk.cylinder);
+    same(0u32, b.custom.disk.drives[0].cylinder);
 }
 
 #[test]
 fn test_empty_drive() -> void {
     var b: Bus = machine();
-    b.custom.disk.inserted = false;
+    b.custom.disk.drives[0].inserted = false;
     lines(&mut b, 0xF7u32);
     step(&mut b, 0xF7u32);
     // Still changed after a step, and neither ready nor write protected.
+    same(0x28u32, status(&mut b));
+}
+
+#[test]
+fn test_external_drives() -> void {
+    var b: Bus = machine();
+    // DF1 (select bit 10 hex) is not there until it is connected.
+    lines(&mut b, 0xEFu32);
+    same(0x3Cu32, status(&mut b));
+    b.custom.disk.connect(1, true);
+    // It identifies itself as a 3.5 inch drive on the ready line. Empty, on track 0.
+    same(0x08u32, status(&mut b));
+    step(&mut b, 0xEDu32);
+    same(1u32, b.custom.disk.drives[1].cylinder);
+    same(0u32, b.custom.disk.drives[0].cylinder);
+    b.custom.disk.connect(1, false);
+    same(0x3Cu32, status(&mut b));
+}
+
+#[test]
+fn test_eject() -> void {
+    var b: Bus = machine();
+    lines(&mut b, 0xF7u32);
+    step(&mut b, 0xF7u32);
+    same(0x24u32, status(&mut b));
+    b.custom.disk.drives[0].image = alloc_bytes(16);
+    b.custom.disk.drives[0].eject();
     same(0x28u32, status(&mut b));
 }
 
@@ -88,10 +115,10 @@ fn test_motor_follows_the_line_at_selection() -> void {
     var b: Bus = machine();
     lines(&mut b, 0xF7u32);
     lines(&mut b, 0x77u32);
-    expect_false(b.custom.disk.motor);
+    expect_false(b.custom.disk.drives[0].motor);
     lines(&mut b, 0x7Fu32);
     lines(&mut b, 0x77u32);
-    expect_true(b.custom.disk.motor);
+    expect_true(b.custom.disk.drives[0].motor);
     same(0x20u32, status(&mut b) & 0x20u32);
     var k: i32 = 0;
     while k < 6100 {
@@ -193,12 +220,12 @@ fn test_track_read_by_dma() -> void {
 fn test_mfm_clock_bits() -> void {
     // Between two ones there are one to three zeros, except in the sync marks.
     var b: Bus = machine();
-    b.custom.disk.encode_track(7u32);
+    b.custom.disk.drives[0].encode_track(7u32);
     var zeros: i32 = 1;
     var bad: i32 = 0;
     var k: i64 = 0;
     while k < 6250 {
-        let word: u32 = b.custom.disk.word_at(k);
+        let word: u32 = b.custom.disk.drives[0].word_at(k);
         var mask: u32 = 0x8000u32;
         while mask != 0u32 {
             if (word & mask) != 0u32 {

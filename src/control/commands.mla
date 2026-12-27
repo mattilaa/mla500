@@ -1,0 +1,306 @@
+/// \file commands.mla
+/// \brief What mla500 does for each mla500cli command: the things done by hand to a real
+/// machine, such as changing disks and plugging in a joystick.
+
+mod std::strbuf;
+mod amiga::sys;
+mod amiga::bus;
+mod amiga::custom;
+mod amiga::floppy;
+mod amiga::input;
+mod m68k::cpu;
+mod video::screen;
+mod control::words;
+mod machine;
+use std::strbuf::len;
+use std::strbuf::byte_at;
+use amiga::sys::*;
+use amiga::bus::*;
+use amiga::custom::*;
+use amiga::floppy::*;
+use amiga::input::*;
+use m68k::cpu::*;
+use video::screen::*;
+use control::words::*;
+use machine::*;
+
+impl Machine {
+    // "df0" to "df3" as a number, or -1.
+    fn drive_number(name: str8) -> i64 {
+        let names: fixedarray<str8, 4> = ["df0", "df1", "df2", "df3"];
+        var n: i64 = 0;
+        while n < 4 {
+            if same_text(names[n], name) {
+                return n;
+            }
+            n += 1;
+        }
+        return -1;
+    }
+
+    fn port_number(name: str8) -> i64 {
+        return same_text(name, "port1") || same_text(name, "1") ? 0
+            : same_text(name, "port2") || same_text(name, "2") ? 1 : -1;
+    }
+
+    fn status(self: &Self, screen: &Screen) -> str8 {
+        var text: str8 = format!("ok\n{}\n", self.paused ? "paused" : "running");
+        var n: i64 = 0;
+        while n < 4 {
+            let path: str8 = self.cpu.bus.custom.disk.drives[n].path;
+            text = format!("{}df{}: {}\n", text, n, !self.cpu.bus.custom.disk.drives[n].connected ? "not connected"
+                : self.cpu.bus.custom.disk.drives[n].inserted ? path : "empty");
+            n += 1;
+        }
+        let devices: fixedarray<str8, 3> = ["nothing", "mouse", "joystick"];
+        text = format!("{}port1: {}\nport2: {}\n", text, devices[i64(self.cpu.bus.custom.input.devices[0])],
+                       devices[i64(self.cpu.bus.custom.input.devices[1])]);
+        return format!("{}filter: {}\n", text, Look::filter_name(screen.look.filter));
+    }
+
+    fn disk_command(self: &mut Self, verb: str8, request: str8) -> str8 {
+        let n: i64 = Machine::drive_number(word(request, 1));
+        if n < 0 {
+            return "error: which drive? Use df0, df1, df2 or df3";
+        }
+        if same_text(verb, "connect") {
+            self.cpu.bus.custom.disk.connect(n, true);
+            return n == 0 ? "ok" : "ok: AmigaDOS looks for drives when it starts, so reset to use it";
+        }
+        if same_text(verb, "disconnect") {
+            if n == 0 {
+                return "error: df0 is built into the machine";
+            }
+            self.cpu.bus.custom.disk.connect(n, false);
+            return "ok";
+        }
+        if !self.cpu.bus.custom.disk.drives[n].connected {
+            return format!("error: df{} is not connected (use: connect df{})", n, n);
+        }
+        if same_text(verb, "eject") {
+            if !self.cpu.bus.custom.disk.drives[n].inserted {
+                return format!("error: df{} is empty", n);
+            }
+            self.cpu.bus.custom.disk.drives[n].eject();
+            return "ok";
+        }
+        let path: str8 = word(request, 2);
+        if len(path) == 0 {
+            return "error: which disk? Give an ADF file";
+        }
+        let problem: str8 = self.cpu.bus.custom.disk.drives[n].insert(path);
+        return len(problem) > 0 ? format!("error: {}: {}", path, problem) : "ok";
+    }
+
+    fn plug_command(self: &mut Self, verb: str8, request: str8) -> str8 {
+        let port: i64 = Machine::port_number(word(request, 1));
+        if port < 0 {
+            return "error: which port? Use port1 or port2";
+        }
+        var device: u32 = 0u32;
+        if same_text(verb, "plug") {
+            let name: str8 = word(request, 2);
+            device = same_text(name, "mouse") ? 1u32 : same_text(name, "joystick") ? 2u32 : 0u32;
+            if device == 0u32 {
+                return "error: what to plug in? Use mouse or joystick";
+            }
+            // There is only one mouse.
+            if device == 1u32 && self.cpu.bus.custom.input.devices[1 - port] == 1u32 {
+                self.cpu.bus.custom.input.devices[1 - port] = 0u32;
+            }
+        }
+        self.cpu.bus.custom.input.devices[port] = device;
+        self.cpu.bus.custom.input.held_sticks[port] = 0u32;
+        return "ok";
+    }
+
+    // joystick [PORT] WORDS: hold exactly these directions and buttons.
+    fn joystick_command(self: &mut Self, request: str8) -> str8 {
+        var at: i64 = 1;
+        var port: i64 = Machine::port_number(word(request, 1));
+        if port >= 0 {
+            at = 2;
+        } else {
+            port = 1;
+        }
+        if self.cpu.bus.custom.input.devices[port] != 2u32 {
+            return format!("error: no joystick in port{} (use: plug port{} joystick)", port + 1, port + 1);
+        }
+        let names: fixedarray<str8, 7> = ["up", "down", "left", "right", "fire", "fire2", "release"];
+        var held: u32 = 0u32;
+        if len(word(request, at)) == 0 {
+            return "error: use up, down, left, right, fire, fire2 or release";
+        }
+        while len(word(request, at)) > 0 {
+            var k: i64 = 0;
+            while k < 7 && !same_text(names[k], word(request, at)) {
+                k += 1;
+            }
+            if k == 7 {
+                return format!("error: unknown direction {}", word(request, at));
+            }
+            held = held | ((1u32 << u32(k)) & 63u32);
+            at += 1;
+        }
+        self.cpu.bus.custom.input.held_sticks[port] = held;
+        return "ok";
+    }
+
+    fn mouse_command(self: &mut Self, screen: &mut Screen, request: str8) -> str8 {
+        if self.cpu.bus.custom.input.devices[0] != 1u32 && self.cpu.bus.custom.input.devices[1] != 1u32 {
+            return "error: no mouse is plugged in (use: plug port1 mouse)";
+        }
+        let what: str8 = word(request, 1);
+        if same_text(what, "move") {
+            let dx: i64 = whole_number(word(request, 2), -10000, 10000);
+            let dy: i64 = whole_number(word(request, 3), -10000, 10000);
+            if dx < -10000 || dy < -10000 {
+                return "error: use mouse move DX DY, each from -10000 to 10000";
+            }
+            screen.mouse_dx += f32(dx);
+            screen.mouse_dy += f32(dy);
+            return "ok";
+        }
+        let down: bool = same_text(what, "down");
+        let button: str8 = word(request, 2);
+        if !down && !same_text(what, "up") {
+            return "error: use mouse move, down, up or click";
+        }
+        if same_text(button, "left") {
+            self.cpu.bus.custom.input.mouse_left = down;
+        } else if same_text(button, "right") {
+            self.cpu.bus.custom.input.mouse_right = down;
+        } else if same_text(button, "middle") {
+            self.cpu.bus.custom.input.mouse_middle = down;
+        } else {
+            return "error: which button? Use left, right or middle";
+        }
+        return "ok";
+    }
+
+    // key NAME[+NAME...] down|up
+    fn key_command(self: &mut Self, request: str8) -> str8 {
+        let names: str8 = word(request, 1);
+        let down: bool = same_text(word(request, 2), "down");
+        if !down && !same_text(word(request, 2), "up") {
+            return "error: use key NAME, key NAME down or key NAME up";
+        }
+        var n: i64 = 0;
+        while len(part(names, n, 43)) > 0 {
+            if named_key(part(names, n, 43)) < 0 {
+                return format!("error: unknown key {}", part(names, n, 43));
+            }
+            n += 1;
+        }
+        if n == 0 {
+            return "error: which key?";
+        }
+        var k: i64 = 0;
+        while k < n {
+            self.cpu.bus.custom.input.key(u32(named_key(part(names, k, 43))), down);
+            k += 1;
+        }
+        return "ok";
+    }
+
+    fn type_command(self: &mut Self, text: str8) -> str8 {
+        // Each character takes up to five places in the keyboard queue.
+        if len(text) == 0 || len(text) > 800 {
+            return "error: type 1 to 800 characters";
+        }
+        var k: i64 = 0;
+        while k < len(text) {
+            var character: i32 = byte_at(text, k);
+            // Return is written as \\n, because a request is a single line.
+            if character == 92 && k + 1 < len(text) && byte_at(text, k + 1) == 110 {
+                character = 10;
+                k += 1;
+            }
+            let code: i32 = character_key(character);
+            if code >= 0 {
+                if code > 255 {
+                    self.cpu.bus.custom.input.key(0x60u32, true);
+                }
+                self.cpu.bus.custom.input.key(u32(code & 255), true);
+                self.cpu.bus.custom.input.key(u32(code & 255), false);
+                if code > 255 {
+                    self.cpu.bus.custom.input.key(0x60u32, false);
+                }
+                self.cpu.bus.custom.input.pause_keys();
+            }
+            k += 1;
+        }
+        return "ok";
+    }
+
+    /// @brief Carry out a request from mla500cli and return the reply.
+    pub fn command(self: &mut Self, screen: &mut Screen, request: str8) -> str8 {
+        let verb: str8 = word(request, 0);
+        if same_text(verb, "status") {
+            return self.status(&screen);
+        }
+        if same_text(verb, "insert") || same_text(verb, "eject") || same_text(verb, "connect")
+            || same_text(verb, "disconnect") {
+            return self.disk_command(verb, request);
+        }
+        if same_text(verb, "plug") || same_text(verb, "unplug") {
+            return self.plug_command(verb, request);
+        }
+        if same_text(verb, "joystick") {
+            return self.joystick_command(request);
+        }
+        if same_text(verb, "mouse") {
+            return self.mouse_command(&mut screen, request);
+        }
+        if same_text(verb, "key") {
+            return self.key_command(request);
+        }
+        if same_text(verb, "type") {
+            return self.type_command(word(request, 1));
+        }
+        if same_text(verb, "reset") {
+            self.cpu.reset();
+            return "ok";
+        }
+        if same_text(verb, "power-cycle") {
+            self.cpu.bus.clear_ram();
+            self.cpu.reset();
+            return "ok";
+        }
+        if same_text(verb, "power-off") {
+            screen.open = false;
+            return "ok";
+        }
+        if same_text(verb, "pause") || same_text(verb, "resume") {
+            self.paused = same_text(verb, "pause");
+            return "ok";
+        }
+        if same_text(verb, "filter") {
+            let filter: i32 = Look::filter_number(word(request, 1));
+            if filter < 0 {
+                return "error: use crt, smooth, sharp or raw";
+            }
+            screen.look.filter = filter;
+            return "ok";
+        }
+        if same_text(verb, "set") {
+            return screen.look.set(word(request, 1), word(request, 2)) ? "ok"
+                : "error: use set NAME VALUE with scanlines, curvature, mask, glow, softness or vignette (0-100), brightness (50-200) or mouse-speed (10-400)";
+        }
+        if same_text(verb, "fullscreen") {
+            if same_text(word(request, 1), "on") != screen.fullscreen {
+                screen.toggle_fullscreen();
+            }
+            return "ok";
+        }
+        if same_text(verb, "screenshot") {
+            if len(word(request, 1)) == 0 {
+                return "error: which file?";
+            }
+            screen.draw(1.0);
+            let problem: str8 = screen.save(word(request, 1));
+            return len(problem) > 0 ? format!("error: {}", problem) : "ok";
+        }
+        return format!("error: unknown command {} (see mla500cli help)", verb);
+    }
+}

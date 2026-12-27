@@ -1,0 +1,43 @@
+/// \file machine.mla
+/// \brief A complete computer: the CPU with its bus and chips, and its remote control.
+
+mod amiga::sys;
+mod amiga::bus;
+mod amiga::custom;
+mod m68k::cpu;
+mod m68k::ea;
+mod m68k::decode;
+mod control::socket;
+use amiga::sys::*;
+use amiga::bus::*;
+use amiga::custom::*;
+use m68k::cpu::*;
+use m68k::ea::*;
+use m68k::decode::*;
+use control::socket::*;
+
+pub struct Machine {
+    var cpu: Cpu;
+    var paused: bool;
+    var server: Socket;
+    var caller: Socket;
+    var caller_since: i64;
+};
+
+impl Machine {
+    /// @brief Run to the end of the current frame.
+    pub fn run_frame(self: &mut Self) -> void {
+        let frame: i64 = self.cpu.bus.custom.frames;
+        while self.cpu.bus.custom.frames == frame && !self.cpu.halted {
+            self.cpu.step();
+        }
+    }
+
+    pub fn halted(self: &Self) -> i32 {
+        if self.cpu.halted {
+            eprintln!("error: the CPU halted on a double fault");
+            return 1;
+        }
+        return 0;
+    }
+}

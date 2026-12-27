@@ -6,12 +6,14 @@ mod amiga::sys;
 mod amiga::custom;
 mod amiga::input;
 mod video::keys;
+mod control::words;
 mod video::shader;
 use std::strbuf::len;
 use amiga::sys::*;
 use amiga::custom::*;
 use amiga::input::*;
 use video::keys::*;
+use control::words::*;
 use video::shader::*;
 
 // The SDL3 functions used here. Structures are passed as raw memory, laid out as in the
@@ -74,6 +76,57 @@ pub struct Look {
     var mouse_speed: f32;
     var arrows: bool;
 };
+
+impl Look {
+    pub fn filter_name(filter: i32) -> str8 {
+        let names: fixedarray<str8, 4> = ["raw", "sharp", "smooth", "crt"];
+        return names[i64(filter & 3)];
+    }
+
+    /// @brief Number of a filter, or -1.
+    pub fn filter_number(name: str8) -> i32 {
+        var k: i32 = 0;
+        while k < 4 {
+            if same_text(Look::filter_name(k), name) {
+                return k;
+            }
+            k += 1;
+        }
+        return -1;
+    }
+
+    /// @brief Change a numeric setting. Returns false if the name or value is wrong.
+    pub fn set(self: &mut Self, name: str8, value: str8) -> bool {
+        let low: i64 = same_text(name, "brightness") ? 50 : same_text(name, "mouse-speed") ? 10 : 0;
+        let high: i64 = same_text(name, "brightness") ? 200 : same_text(name, "mouse-speed") ? 400 : 100;
+        let number: i64 = whole_number(value, low, high);
+        if number < low {
+            return false;
+        }
+        let amount: f32 = f32(f64(number) / 100.0);
+        if same_text(name, "scanlines") {
+            self.scanlines = amount;
+        } else if same_text(name, "curvature") {
+            self.curvature = amount;
+        } else if same_text(name, "mask") {
+            self.mask = amount;
+        } else if same_text(name, "glow") {
+            self.glow = amount;
+        } else if same_text(name, "softness") {
+            self.softness = amount;
+        } else if same_text(name, "vignette") {
+            self.vignette = amount;
+        } else if same_text(name, "brightness") {
+            self.brightness = amount;
+        } else if same_text(name, "mouse-speed") {
+            // At 100 the pointer moves half a low resolution pixel per point.
+            self.mouse_speed = amount * f32(0.5);
+        } else {
+            return false;
+        }
+        return true;
+    }
+}
 
 pub struct Screen {
     var look: Look;
@@ -219,7 +272,7 @@ impl Screen {
         }
     }
 
-    fn toggle_fullscreen(self: &mut Self) -> void {
+    pub fn toggle_fullscreen(self: &mut Self) -> void {
         self.fullscreen = !self.fullscreen;
         self.capture_mouse(self.fullscreen);
         unsafe {
@@ -236,10 +289,11 @@ impl Screen {
         }
     }
 
-    /// @brief Whether presenting waits for the display: not when minimized or covered.
+    /// @brief Whether presenting waits for the display: not when minimized, covered or
+    /// off screen.
     pub fn visible(self: &Self) -> bool {
         unsafe {
-            return (SDL_GetWindowFlags(self.window) & 0x44u64) == 0u64;
+            return !Screen::missing(self.window) && (SDL_GetWindowFlags(self.window) & 0x44u64) == 0u64;
         }
     }
 
@@ -421,7 +475,7 @@ impl Screen {
             }
         }
         self.move_mouse(&mut input);
-        input.stick = self.key_stick | self.read_gamepad();
+        input.host_stick = self.key_stick | self.read_gamepad();
     }
 
     /// @brief Take the picture the machine has just finished.

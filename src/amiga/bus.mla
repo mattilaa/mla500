@@ -214,6 +214,17 @@ impl Bus {
 
     // ---- memory ----
 
+    /// @brief Forget everything in RAM, as when the power is off.
+    pub fn clear_ram(self: &mut Self) -> void {
+        var k: i64 = 0;
+        while k < rom_offset() {
+            unsafe {
+                self.mem[k] = 0u8;
+            }
+            k += 1;
+        }
+    }
+
     /// @brief Install a 256 KB (mirrored) or 512 KB Kickstart image from a file.
     /// Returns an empty string, or the reason it was rejected.
     pub fn load_rom(self: &mut Self, path: str8) -> str8 {

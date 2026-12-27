@@ -1,0 +1,261 @@
+/// \file cli.mla
+/// \brief mla500cli: does to a running mla500 what hands do to a real Amiga 500.
+
+mod std::strbuf;
+mod std::env;
+mod amiga::sys;
+mod control::socket;
+mod control::words;
+use std::strbuf::len;
+use std::strbuf::byte_at;
+use std::strbuf::sub;
+use std::env::env_cwd;
+use amiga::sys::*;
+use control::socket::*;
+use control::words::*;
+
+extern fn usleep(microseconds: u32) -> i32;
+extern fn isatty(fd: i32) -> i32;
+extern fn read(fd: i32, buf: ptr<u8>, size: i64) -> i64;
+
+fn print_help() -> void {
+    print!("{}", "Usage: mla500cli [--socket PATH] [COMMAND...]
+
+Commands a running mla500. Without a command it reads commands from standard input, one per
+line; put quotes around words that contain spaces.
+
+Disks (drives df0 to df3)
+  insert DRIVE FILE          put an ADF disk image in a drive
+  eject DRIVE                take the disk out
+  connect DRIVE              plug in an external drive, df1 to df3
+  disconnect DRIVE           unplug an external drive
+
+Controller ports (port1 and port2)
+  plug PORT mouse|joystick   plug in a device
+  unplug PORT                leave the port empty
+  joystick [PORT] WORDS      hold up, down, left, right, fire or fire2; or release
+  joystick [PORT] tap WORDS  the same for a moment
+  mouse move DX DY           move the mouse
+  mouse click BUTTON         click left, right or middle; also down and up
+
+Keyboard
+  type TEXT                  type text; write \\\\n for return
+  key NAME [down|up]         press a key, or several: ctrl+c, lamiga+m, f1, return, up
+
+Machine
+  status                     show drives, ports and settings
+  reset                      reset, keeping the memory
+  power-cycle                switch off and on, clearing the memory
+  power-off                  quit mla500
+  pause, resume              stop and continue
+
+Picture
+  filter NAME                crt, smooth, sharp or raw
+  set NAME VALUE             scanlines, curvature, mask, glow, softness, vignette,
+                             brightness or mouse-speed
+  fullscreen on|off
+  screenshot FILE            write a PNG file
+
+In a list of commands, wait SECONDS pauses the list.
+");
+}
+
+struct Client {
+    var path: str8;
+};
+
+impl Client {
+    /// @brief Send one request, print the reply and return the exit code.
+    fn send(self: &Self, request: str8) -> i32 {
+        var link: Socket {};
+        if !link.dial(self.path) {
+            eprintln!("error: no mla500 is listening at {}", self.path);
+            return 1;
+        }
+        link.say(format!("{}\n", request));
+        var quiet: i32 = 0;
+        while quiet < 5 {
+            let before: i64 = link.used;
+            if !link.fill(1000) {
+                break;
+            }
+            quiet = link.used == before ? quiet + 1 : 0;
+        }
+        let reply: str8 = link.text();
+        link.hang_up();
+        if len(reply) == 0 {
+            eprintln!("error: mla500 did not answer");
+            return 1;
+        }
+        if byte_at(reply, 0) == 101 {
+            eprintln!("{}", reply);
+            return 1;
+        }
+        // "ok" alone needs no output. Text after it does.
+        if len(reply) > 3 {
+            println!("{}", sub(reply, byte_at(reply, 2) == 58 ? 4 : 3, len(reply)));
+        }
+        return 0;
+    }
+
+    // mla500 has a working directory of its own, so it needs whole paths.
+    fn whole_path(path: str8) -> str8 {
+        return len(path) == 0 || byte_at(path, 0) == 47 ? path : format!("{}/{}", env_cwd(), path);
+    }
+
+    fn pause(seconds: f64) -> void {
+        unsafe {
+            usleep(u32(seconds * 1000000.0));
+        }
+    }
+
+    // Do something, wait for a few frames and undo it.
+    fn briefly(self: &Self, first: str8, second: str8) -> i32 {
+        let result: i32 = self.send(first);
+        if result != 0 {
+            return result;
+        }
+        Client::pause(0.1);
+        return self.send(second);
+    }
+
+    /// @brief Run a command given as words separated by tabs.
+    fn run(self: &Self, request: str8) -> i32 {
+        let verb: str8 = word(request, 0);
+        if same_text(verb, "help") {
+            print_help();
+            return 0;
+        }
+        if same_text(verb, "wait") {
+            let seconds: i64 = whole_number(word(request, 1), 0, 3600);
+            if seconds < 0 {
+                eprintln!("error: wait 0 to 3600 seconds");
+                return 1;
+            }
+            Client::pause(f64(seconds));
+            return 0;
+        }
+        if same_text(verb, "insert") {
+            return self.send(format!("insert\t{}\t{}", word(request, 1), Client::whole_path(word(request, 2))));
+        }
+        if same_text(verb, "screenshot") {
+            return self.send(format!("screenshot\t{}", Client::whole_path(word(request, 1))));
+        }
+        if same_text(verb, "key") && len(word(request, 2)) == 0 {
+            return self.briefly(format!("key\t{}\tdown", word(request, 1)), format!("key\t{}\tup", word(request, 1)));
+        }
+        if same_text(verb, "mouse") && same_text(word(request, 1), "click") {
+            return self.briefly(format!("mouse\tdown\t{}", word(request, 2)), format!("mouse\tup\t{}", word(request, 2)));
+        }
+        if same_text(verb, "joystick") {
+            // joystick [PORT] tap WORDS
+            let at: i64 = same_text(word(request, 1), "tap") ? 1 : same_text(word(request, 2), "tap") ? 2 : 0;
+            if at > 0 {
+                let port: str8 = at == 2 ? word(request, 1) : "port2";
+                var held: str8 = format!("joystick\t{}", port);
+                var k: i64 = at + 1;
+                while len(word(request, k)) > 0 {
+                    held = format!("{}\t{}", held, word(request, k));
+                    k += 1;
+                }
+                return self.briefly(held, format!("joystick\t{}\trelease", port));
+            }
+        }
+        return self.send(request);
+    }
+
+    // Split a typed line at spaces outside quotes.
+    fn split(line: str8) -> str8 {
+        var out: str8 = "";
+        var quote: i32 = 0;
+        var gap: bool = false;
+        var k: i64 = 0;
+        while k < len(line) {
+            let c: i32 = byte_at(line, k);
+            if quote == 0 && (c == 34 || c == 39) {
+                quote = c;
+            } else if quote != 0 && c == quote {
+                quote = 0;
+            } else if quote == 0 && (c == 32 || c == 9) {
+                gap = len(out) > 0;
+            } else {
+                out = format!("{}{}{}", out, gap ? "\t" : "", sub(line, k, 1));
+                gap = false;
+            }
+            k += 1;
+        }
+        return out;
+    }
+
+    /// @brief Read commands until the end of input. A script stops at the first error.
+    fn read_commands(self: &Self) -> i32 {
+        var typed: bool = false;
+        unsafe {
+            typed = isatty(0) != 0;
+        }
+        let buffer: ptr<u8> = alloc_bytes(1);
+        var line: str8 = "";
+        var last: i32 = 0;
+        if typed {
+            println!("mla500cli: help lists the commands, control-D ends");
+            print!("> ");
+            flush_output();
+        }
+        while true {
+            var c: str8 = "";
+            var ended: bool = false;
+            unsafe {
+                ended = read(0, buffer, 1) <= 0;
+                c = ended || buffer[0] == 10u8 ? "\n" : text_from(buffer, 1);
+            }
+            if byte_at(c, 0) != 10 {
+                line = format!("{}{}", line, c);
+                continue;
+            }
+            let request: str8 = Client::split(line);
+            line = "";
+            if len(request) > 0 && byte_at(request, 0) != 35 {
+                last = self.run(request);
+                if last != 0 && !typed {
+                    return last;
+                }
+            }
+            if ended {
+                return typed ? 0 : last;
+            }
+            if typed {
+                print!("> ");
+                flush_output();
+            }
+        }
+        return last;
+    }
+}
+
+fn main(argc: i32, args: list<str8>) -> i32 {
+    var client: Client {};
+    client.path = default_socket();
+    var at: i64 = 1;
+    if argc > 1 && same_text(args[1], "--socket") {
+        if argc < 3 {
+            eprintln!("error: --socket needs a path");
+            return 2;
+        }
+        client.path = args[2];
+        at = 3;
+    }
+    if i64(argc) <= at {
+        return client.read_commands();
+    }
+    if same_text(args[at], "--help") || same_text(args[at], "-h") {
+        print_help();
+        return 0;
+    }
+    var request: str8 = args[at];
+    at += 1;
+    while at < i64(argc) {
+        request = format!("{}\t{}", request, args[at]);
+        at += 1;
+    }
+    return client.run(request);
+}
