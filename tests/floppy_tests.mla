@@ -134,13 +134,30 @@ fn test_index_pulse_once_per_turn() -> void {
     lines(&mut b, 0x77u32);
     var pulses: i32 = 0;
     var k: i32 = 0;
-    // 300 rpm is 3125 raster lines per turn.
-    while k < 3125 * 3 {
+    // At 300 rpm a turn takes 3125.1 raster lines.
+    while k < 3126 * 3 {
         b.idle(454u32);
         pulses += (b.peek16(0xBFDD00u32) & 0x1000u32) != 0u32 ? 1 : 0;
         k += 1;
     }
     expect_eq_i32(3, pulses);
+}
+
+#[test]
+fn test_data_rate() -> void {
+    // Without word sync a transfer starts at once, so it takes exactly as long as its data:
+    // 7358 words of 112 colour clocks, as in the loader of Pinball Dreams.
+    var b: Bus = machine();
+    lines(&mut b, 0x77u32);
+    b.poke16(0xDFF096u32, 0x8210u32);
+    b.poke16(0xDFF024u32, 0x9CBEu32);
+    b.poke16(0xDFF024u32, 0x9CBEu32);
+    let start: i64 = b.cycles;
+    while (b.peek16(0xDFF01Eu32) & 2u32) == 0u32 {
+        b.idle(2u32);
+    }
+    let lines_taken: i64 = (b.cycles - start) / 454;
+    expect_true(lines_taken >= 3629 && lines_taken <= 3632);
 }
 
 fn decode(b: &mut Bus, odd: u32, even: u32) -> u32 {
@@ -168,9 +185,9 @@ fn test_track_read_by_dma() -> void {
     while (b.peek16(0xDFF01Eu32) & 2u32) == 0u32 {
         b.idle(2u32);
     }
-    // Two words per raster line, after waiting for a sync mark.
+    // A word takes 16 bits of seven colour clocks. Before that comes the wait for a sync mark.
     let took: i64 = (b.cycles - start) / 454;
-    expect_true(took >= 3250 && took < 3250 + 280);
+    expect_true(took >= 3206 && took < 3206 + 280);
     same(0x1000u32, b.peek16(0xDFF01Eu32) & 0x1000u32);
 
     // The first sync word starts the transfer; the second is in memory.
@@ -224,7 +241,7 @@ fn test_mfm_clock_bits() -> void {
     var zeros: i32 = 1;
     var bad: i32 = 0;
     var k: i64 = 0;
-    while k < 6250 {
+    while k < 6334 {
         let word: u32 = b.custom.disk.drives[0].word_at(k);
         var mask: u32 = 0x8000u32;
         while mask != 0u32 {
