@@ -1,0 +1,390 @@
+/// \file blitter.mla
+/// \brief Blitter: block copies with logic, shifts, masks and fills, and line drawing.
+///
+/// Each word takes a fixed pattern of 2 to 4 colour clocks, one per memory access or idle
+/// step, and `step` runs one of them. Results are written one word late, as in hardware, so
+/// overlapping copies behave the same.
+
+pub struct Blitter {
+    // Registers DFF040-07E as written, indexed by (offset - 40) / 2.
+    var regs: fixedarray<u32, 32>;
+    // C, B, A and D, in register order.
+    var pointers: fixedarray<u32, 4>;
+    var chip: ptr<u8>;
+    var busy: bool;
+    // True while every result word has been zero.
+    var zero: bool;
+
+    // Steps per word, a hex digit each from the lowest up: 0 idle, 1 A, 2 B, 3 C, 4 D.
+    var pattern: u32;
+    var length: u32;
+    var phase: u32;
+    var width: u32;
+    var column: u32;
+    var rows: u32;
+    // All words are done except for the last write.
+    var finishing: bool;
+
+    var a: u32;
+    var b: u32;
+    var c: u32;
+    var last_a: u32;
+    var last_b: u32;
+    // B after shifting. Writing BLTBDAT shifts too, with the value of BLTCON1 at that time.
+    var shifted_b: u32;
+    var fill_carry: u32;
+    // Result waiting to be written, and whether it is the last one of its row.
+    var result: u32;
+    var pending: bool;
+    var pending_end: bool;
+
+    // Line mode: bit position in the word, texture, sign of the error term, single-dot mode.
+    var line_x: u32;
+    var texture: u32;
+    var negative: bool;
+    var dotted: bool;
+    var first_dot: bool;
+};
+
+impl Blitter {
+    pub fn power_on(self: &mut Self, chip: ptr<u8>) -> void {
+        self.chip = chip;
+        self.reset();
+    }
+
+    pub fn reset(self: &mut Self) -> void {
+        self.busy = false;
+        self.zero = false;
+        self.last_b = 0u32;
+    }
+
+    fn load(self: &Self, addr: u32) -> u32 {
+        let at: i64 = i64(addr & 0x7FFFEu32);
+        unsafe {
+            return (u32(self.chip[at]) << 8) | u32(self.chip[at + 1]);
+        }
+    }
+
+    fn store(self: &mut Self, addr: u32, value: u32) -> void {
+        let at: i64 = i64(addr & 0x7FFFEu32);
+        unsafe {
+            self.chip[at] = u8((value >> 8) & 255u32);
+            self.chip[at + 1] = u8(value & 255u32);
+        }
+    }
+
+    fn signed(value: u32) -> u32 {
+        return ((value & 0xFFFFu32) ^ 0x8000u32) - 0x8000u32;
+    }
+
+    fn con0(self: &Self) -> u32 {
+        return self.regs[0];
+    }
+
+    fn con1(self: &Self) -> u32 {
+        return self.regs[1];
+    }
+
+    fn line_mode(self: &Self) -> bool {
+        return (self.regs[1] & 1u32) != 0u32;
+    }
+
+    fn descending(self: &Self) -> bool {
+        return (self.regs[1] & 3u32) == 2u32;
+    }
+
+    // Modulo of pointer 0-3 (C, B, A, D). It is always even.
+    fn modulo(self: &Self, index: i64) -> u32 {
+        return Blitter::signed(self.regs[16 + index] & 0xFFFEu32);
+    }
+
+    /// @brief Write the register at offset 40-7E. Writing BLTSIZE starts a blit.
+    pub fn write(self: &mut Self, offset: u32, value: u32) -> void {
+        let index: i64 = i64((offset - 0x40u32) >> 1);
+        self.regs[index] = value;
+        if offset >= 0x48u32 && offset < 0x58u32 {
+            let which: i64 = i64((offset - 0x48u32) >> 2);
+            let old: u32 = self.pointers[which];
+            self.pointers[which] = (offset & 2u32) == 0u32 ? (value << 16) | (old & 0xFFFFu32)
+                                                         : (old & 0xFFFF0000u32) | (value & 0xFFFEu32);
+        }
+        if offset == 0x58u32 {
+            self.start(value);
+        }
+        if offset == 0x70u32 {
+            self.c = value;
+        }
+        if offset == 0x72u32 {
+            self.load_b(value);
+        }
+        if offset == 0x74u32 {
+            self.a = value;
+        }
+    }
+
+    fn start(self: &mut Self, size: u32) -> void {
+        self.rows = (size >> 6) & 1023u32;
+        if self.rows == 0u32 {
+            self.rows = 1024u32;
+        }
+        self.width = size & 63u32;
+        if self.width == 0u32 {
+            self.width = 64u32;
+        }
+        self.busy = true;
+        self.zero = true;
+        self.finishing = false;
+        self.phase = 0u32;
+        self.column = 0u32;
+        self.last_a = 0u32;
+        self.pending = false;
+        self.fill_carry = (self.con1() >> 2) & 1u32;
+        if self.line_mode() {
+            let shift: u32 = self.con1() >> 12;
+            self.pattern = 0x4030u32;
+            self.length = 4u32;
+            self.line_x = self.con0() >> 12;
+            self.texture = ((self.regs[25] >> shift) | (self.regs[25] << (16u32 - shift))) & 0xFFFFu32;
+            self.negative = (self.con1() & 0x40u32) != 0u32;
+            self.dotted = false;
+            self.first_dot = true;
+            return;
+        }
+        // Indexed by the channels in use: A 8, B 4, C 2, D 1.
+        let patterns: fixedarray<u32, 16> = [
+            0x00u32, 0x04u32, 0x03u32, 0x043u32, 0x002u32, 0x042u32, 0x032u32, 0x0432u32,
+            0x01u32, 0x41u32, 0x31u32, 0x431u32, 0x021u32, 0x421u32, 0x321u32, 0x4321u32];
+        let lengths: u32 = (self.con0() >> 8) & 15u32;
+        self.pattern = patterns[i64(lengths)];
+        // The same index into a list of step counts, lowest digit first.
+        self.length = u32((0x4333322243333222u64 >> u64(lengths * 4u32)) & 15u64);
+    }
+
+    /// @brief True if the next step needs a memory cycle.
+    pub fn needs_bus(self: &Self) -> bool {
+        if self.finishing {
+            return true;
+        }
+        let step: u32 = (self.pattern >> (self.phase * 4u32)) & 15u32;
+        return step != 0u32 && (step != 4u32 || self.pending || self.line_mode());
+    }
+
+    /// @brief Run one colour clock. Returns true when the blit is complete.
+    pub fn step(self: &mut Self) -> bool {
+        if self.finishing {
+            self.write_result();
+            self.busy = false;
+            return true;
+        }
+        if self.line_mode() {
+            return self.line_step();
+        }
+        switch (self.pattern >> (self.phase * 4u32)) & 15u32 {
+            case 1u32: { self.a = self.fetch(2); }
+            case 2u32: {
+                let word: u32 = self.fetch(1);
+                self.load_b(word);
+            }
+            case 3u32: { self.c = self.fetch(0); }
+            case 4u32: { self.write_result(); }
+            default: { self.phase += 0u32; }
+        }
+        self.phase += 1u32;
+        if self.phase < self.length {
+            return false;
+        }
+        self.phase = 0u32;
+        return self.finish_word();
+    }
+
+    fn move_pointer(self: &mut Self, index: i64, row_end: bool) -> void {
+        let distance: u32 = 2u32 + (row_end ? self.modulo(index) : 0u32);
+        if self.descending() {
+            self.pointers[index] -= distance;
+        } else {
+            self.pointers[index] += distance;
+        }
+    }
+
+    fn fetch(self: &mut Self, index: i64) -> u32 {
+        let word: u32 = self.load(self.pointers[index]);
+        self.move_pointer(index, self.column + 1u32 == self.width);
+        return word;
+    }
+
+    fn write_result(self: &mut Self) -> void {
+        if !self.pending {
+            return;
+        }
+        self.pending = false;
+        self.store(self.pointers[3], self.result);
+        self.move_pointer(3, self.pending_end);
+    }
+
+    // Shift a word, filling in bits from the one before it.
+    fn shift(self: &Self, word: u32, before: u32, count: u32) -> u32 {
+        if self.descending() {
+            return (((word << 16) | before) >> (16u32 - count)) & 0xFFFFu32;
+        }
+        return (((before << 16) | word) >> count) & 0xFFFFu32;
+    }
+
+    fn load_b(self: &mut Self, word: u32) -> void {
+        self.shifted_b = self.shift(word, self.last_b, self.con1() >> 12);
+        self.last_b = word;
+        self.b = word;
+    }
+
+    // Bit n of the low byte of BLTCON0 is the result for A, B, C equal to the bits of n.
+    fn combine(self: &Self, a: u32, b: u32, c: u32) -> u32 {
+        let terms: u32 = self.con0();
+        var out: u32 = 0u32;
+        var n: u32 = 0u32;
+        while n < 8u32 {
+            if ((terms >> n) & 1u32) != 0u32 {
+                out = out | (((n & 4u32) != 0u32 ? a : ~a) & ((n & 2u32) != 0u32 ? b : ~b)
+                    & ((n & 1u32) != 0u32 ? c : ~c));
+            }
+            n += 1u32;
+        }
+        return out & 0xFFFFu32;
+    }
+
+    // Fill between pairs of set bits, from right to left. Exclusive leaves out the left edge.
+    fn fill(self: &mut Self, word: u32) -> u32 {
+        let exclusive: bool = (self.con1() & 0x10u32) != 0u32;
+        var carry: u32 = self.fill_carry;
+        var out: u32 = 0u32;
+        var n: u32 = 0u32;
+        while n < 16u32 {
+            let edge: u32 = (word >> n) & 1u32;
+            let before: u32 = carry;
+            carry = carry ^ edge;
+            out = out | ((exclusive ? carry : before | edge) << n);
+            n += 1u32;
+        }
+        self.fill_carry = carry;
+        return out;
+    }
+
+    fn finish_word(self: &mut Self) -> bool {
+        let row_end: bool = self.column + 1u32 == self.width;
+        var a: u32 = self.a;
+        if self.column == 0u32 {
+            a = a & self.regs[2];
+        }
+        if row_end {
+            a = a & self.regs[3];
+        }
+        let shifted_a: u32 = self.shift(a, self.last_a, self.con0() >> 12);
+        self.last_a = a;
+        var out: u32 = self.combine(shifted_a, self.shifted_b, self.c);
+        if (self.con1() & 0x18u32) != 0u32 {
+            out = self.fill(out);
+        }
+        if out != 0u32 {
+            self.zero = false;
+        }
+        self.result = out;
+        self.pending = (self.con0() & 0x100u32) != 0u32;
+        self.pending_end = row_end;
+        self.column += 1u32;
+        if !row_end {
+            return false;
+        }
+        self.column = 0u32;
+        self.fill_carry = (self.con1() >> 2) & 1u32;
+        self.rows -= 1u32;
+        if self.rows > 0u32 {
+            return false;
+        }
+        if self.pending {
+            self.finishing = true;
+            return false;
+        }
+        self.busy = false;
+        return true;
+    }
+
+    // ---- lines ----
+
+    fn step_x(self: &mut Self, left: bool) -> void {
+        if left {
+            if self.line_x == 0u32 {
+                self.pointers[0] -= 2u32;
+            }
+            self.line_x = (self.line_x - 1u32) & 15u32;
+        } else {
+            self.line_x = (self.line_x + 1u32) & 15u32;
+            if self.line_x == 0u32 {
+                self.pointers[0] += 2u32;
+            }
+        }
+    }
+
+    fn step_y(self: &mut Self, up: bool) -> void {
+        if up {
+            self.pointers[0] -= self.modulo(0);
+        } else {
+            self.pointers[0] += self.modulo(0);
+        }
+        self.dotted = false;
+    }
+
+    fn line_step(self: &mut Self) -> bool {
+        if self.phase == 1u32 && (self.con0() & 0x200u32) != 0u32 {
+            self.c = self.load(self.pointers[0]);
+        }
+        self.phase += 1u32;
+        if self.phase < 4u32 {
+            return false;
+        }
+        self.phase = 0u32;
+
+        // One pixel. In single-dot mode only the first one on each row is drawn, for fills.
+        let con1: u32 = self.con1();
+        var a: u32 = (self.a & self.regs[2]) >> self.line_x;
+        if (con1 & 2u32) != 0u32 && self.dotted {
+            a = 0u32;
+        }
+        self.dotted = true;
+        let out: u32 = self.combine(a, (self.texture & 1u32) != 0u32 ? 0xFFFFu32 : 0u32, self.c);
+        self.texture = ((self.texture << 1) | (self.texture >> 15)) & 0xFFFFu32;
+        if out != 0u32 {
+            self.zero = false;
+        }
+        if (self.con0() & 0x200u32) != 0u32 {
+            // The first pixel goes to BLTDPT, the others to where C was read.
+            self.store(self.first_dot ? self.pointers[3] : self.pointers[0], out);
+        }
+        self.first_dot = false;
+
+        // Bresenham: always step along the major axis, and along the other one unless the
+        // error term in BLTAPT is negative.
+        let steep: bool = (con1 & 0x10u32) == 0u32;
+        let negative: bool = self.negative;
+        if (self.con0() & 0x800u32) != 0u32 {
+            self.pointers[2] += self.modulo(negative ? 1 : 2);
+        }
+        if !negative {
+            if steep {
+                self.step_x((con1 & 8u32) != 0u32);
+            } else {
+                self.step_y((con1 & 8u32) != 0u32);
+            }
+        }
+        if steep {
+            self.step_y((con1 & 4u32) != 0u32);
+        } else {
+            self.step_x((con1 & 4u32) != 0u32);
+        }
+        self.negative = (self.pointers[2] & 0x8000u32) != 0u32;
+        self.pointers[3] = self.pointers[0];
+        self.rows -= 1u32;
+        if self.rows > 0u32 {
+            return false;
+        }
+        self.busy = false;
+        return true;
+    }
+}

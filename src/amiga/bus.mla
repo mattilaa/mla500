@@ -190,9 +190,12 @@ impl Bus {
                 return;
             }
             if kind == 1 || kind == 4 {
-                while self.custom.slot_taken(self.beam_h()) {
+                var waited: i32 = 0;
+                while self.custom.slot_taken(self.beam_h()) || self.custom.blitter_first(waited) {
                     self.advance(2);
+                    waited += 1;
                 }
+                self.custom.cpu_slot = true;
             }
         }
         self.advance(4);

@@ -1,0 +1,391 @@
+/// \file blitter_tests.mla
+/// \brief Blitter results against simple reference code, and its timing and bus sharing.
+
+mod std::testing;
+mod amiga::bus;
+mod amiga::custom;
+mod amiga::blitter;
+use std::testing::*;
+use amiga::bus::*;
+use amiga::custom::*;
+use amiga::blitter::*;
+
+fn same(expected: u32, actual: u32) -> void {
+    expect_eq_i64(i64(expected), i64(actual));
+}
+
+fn reg(b: &mut Bus, offset: u32, value: u32) -> void {
+    b.poke16(0xDFF000u32 + offset, value);
+}
+
+fn pointer(b: &mut Bus, offset: u32, addr: u32) -> void {
+    b.poke16(0xDFF000u32 + offset, addr >> 16);
+    b.poke16(0xDFF002u32 + offset, addr & 0xFFFFu32);
+}
+
+/// @brief RAM at 0 filled with noise, blitter DMA on, full masks, no modulos.
+fn machine() -> Bus {
+    var b: Bus = Bus::amiga(false);
+    b.poke16(0xBFE200u32, 3u32);
+    b.poke16(0xBFE000u32, 2u32);
+    var seed: u32 = 12345u32;
+    var at: u32 = 0x1000u32;
+    while at < 0x5000u32 {
+        seed = seed * 1103515245u32 + 12345u32;
+        b.poke16(at, seed >> 16);
+        at += 2u32;
+    }
+    reg(&mut b, 0x096u32, 0x8240u32);
+    reg(&mut b, 0x044u32, 0xFFFFu32);
+    reg(&mut b, 0x046u32, 0xFFFFu32);
+    pointer(&mut b, 0x050u32, 0x1000u32);
+    pointer(&mut b, 0x04Cu32, 0x2000u32);
+    pointer(&mut b, 0x048u32, 0x3000u32);
+    pointer(&mut b, 0x054u32, 0x4000u32);
+    return b;
+}
+
+// Start a blit and wait for it. Returns the CPU cycles it took.
+fn blit(b: &mut Bus, width: u32, height: u32) -> i64 {
+    // Clear of refresh, with no other DMA.
+    while b.beam_h() != 8u32 {
+        b.idle(2u32);
+    }
+    let start: i64 = b.cycles;
+    b.poke16(0xDFF058u32, (height << 6) | width);
+    while (b.peek16(0xDFF002u32) & 0x4000u32) != 0u32 {
+        b.idle(2u32);
+    }
+    return b.cycles - start;
+}
+
+#[test]
+fn test_every_logic_function() -> void {
+    var b: Bus = machine();
+    var terms: u32 = 0u32;
+    while terms < 256u32 {
+        reg(&mut b, 0x040u32, 0x0F00u32 | terms);
+        pointer(&mut b, 0x050u32, 0x1000u32 + terms * 2u32);
+        pointer(&mut b, 0x04Cu32, 0x2000u32 + terms * 2u32);
+        pointer(&mut b, 0x048u32, 0x3000u32 + terms * 2u32);
+        pointer(&mut b, 0x054u32, 0x4000u32);
+        blit(&mut b, 1u32, 1u32);
+        let a: u32 = b.peek16(0x1000u32 + terms * 2u32);
+        let bb: u32 = b.peek16(0x2000u32 + terms * 2u32);
+        let c: u32 = b.peek16(0x3000u32 + terms * 2u32);
+        var expected: u32 = 0u32;
+        var k: u32 = 0u32;
+        while k < 16u32 {
+            let n: u32 = ((a >> k) & 1u32) * 4u32 + ((bb >> k) & 1u32) * 2u32 + ((c >> k) & 1u32);
+            expected = expected | (((terms >> n) & 1u32) << k);
+            k += 1u32;
+        }
+        same(expected, b.peek16(0x4000u32));
+        terms += 1u32;
+    }
+}
+
+#[test]
+fn test_shifted_and_masked_copy() -> void {
+    // Three words, masked to the middle of the first and last, moved right by 0-15 pixels.
+    var shift: u32 = 0u32;
+    while shift < 16u32 {
+        var b: Bus = machine();
+        reg(&mut b, 0x040u32, (shift << 12) | 0x09F0u32);
+        reg(&mut b, 0x044u32, 0x0FFFu32);
+        reg(&mut b, 0x046u32, 0xFF00u32);
+        blit(&mut b, 3u32, 1u32);
+        let source: u64 = (u64(b.peek16(0x1000u32) & 0x0FFFu32) << 32)
+            | (u64(b.peek16(0x1002u32)) << 16) | u64(b.peek16(0x1004u32) & 0xFF00u32);
+        let moved: u64 = source >> u64(shift);
+        same(u32((moved >> 32) & 0xFFFFu64), b.peek16(0x4000u32));
+        same(u32((moved >> 16) & 0xFFFFu64), b.peek16(0x4002u32));
+        same(u32(moved & 0xFFFFu64), b.peek16(0x4004u32));
+        shift += 1u32;
+    }
+}
+
+#[test]
+fn test_descending_copy_shifts_left() -> void {
+    var b: Bus = machine();
+    reg(&mut b, 0x040u32, 0x3000u32 | 0x09F0u32);
+    reg(&mut b, 0x042u32, 0x0002u32);
+    pointer(&mut b, 0x050u32, 0x1002u32);
+    pointer(&mut b, 0x054u32, 0x4002u32);
+    blit(&mut b, 2u32, 1u32);
+    let moved: u32 = ((b.peek16(0x1000u32) << 16) | b.peek16(0x1002u32)) << 3;
+    same(moved >> 16, b.peek16(0x4000u32));
+    same(moved & 0xFFFFu32, b.peek16(0x4002u32));
+}
+
+#[test]
+fn test_b_shift_and_constant_data() -> void {
+    var b: Bus = machine();
+    // D = B, with B written by hand: BLTCON1 has to be set first.
+    reg(&mut b, 0x040u32, 0x01CCu32);
+    reg(&mut b, 0x042u32, 0x4000u32);
+    reg(&mut b, 0x072u32, 0x0000u32);
+    reg(&mut b, 0x072u32, 0xABCDu32);
+    blit(&mut b, 2u32, 1u32);
+    same(0x0ABCu32, b.peek16(0x4000u32));
+    same(0x0ABCu32, b.peek16(0x4002u32));
+}
+
+#[test]
+fn test_modulos_and_final_pointers() -> void {
+    var b: Bus = machine();
+    reg(&mut b, 0x040u32, 0x09F0u32);
+    reg(&mut b, 0x064u32, 6u32);
+    reg(&mut b, 0x066u32, 0xFFFCu32);
+    blit(&mut b, 2u32, 3u32);
+    // A moves on by 10 bytes a row; D stays on the same two words.
+    same(b.peek16(0x1014u32), b.peek16(0x4000u32));
+    same(b.peek16(0x1016u32), b.peek16(0x4002u32));
+    same(0x101Eu32, b.custom.blit.pointers[2]);
+    same(0x4000u32, b.custom.blit.pointers[3]);
+}
+
+#[test]
+fn test_overlapping_copy_reads_ahead() -> void {
+    // Copying one word up in memory reads each word before the write that replaces it.
+    var b: Bus = machine();
+    let first: u32 = b.peek16(0x1000u32);
+    let second: u32 = b.peek16(0x1002u32);
+    reg(&mut b, 0x040u32, 0x09F0u32);
+    pointer(&mut b, 0x054u32, 0x1002u32);
+    blit(&mut b, 3u32, 1u32);
+    same(first, b.peek16(0x1002u32));
+    same(second, b.peek16(0x1004u32));
+}
+
+fn filled(word: u32, control: u32) -> u32 {
+    var b: Bus = machine();
+    b.poke16(0x1000u32, word);
+    reg(&mut b, 0x040u32, 0x09F0u32);
+    reg(&mut b, 0x042u32, control | 2u32);
+    blit(&mut b, 1u32, 1u32);
+    return b.peek16(0x4000u32);
+}
+
+#[test]
+fn test_fill_modes() -> void {
+    same(0x1FF8u32, filled(0x1008u32, 0x08u32));
+    same(0x0FF8u32, filled(0x1008u32, 0x10u32));
+    same(0x3C78u32, filled(0x2448u32, 0x08u32));
+    // Starting with the carry set fills the outside.
+    same(0xF00Fu32, filled(0x1008u32, 0x0Cu32));
+}
+
+#[test]
+fn test_zero_flag_and_interrupt() -> void {
+    var b: Bus = machine();
+    reg(&mut b, 0x040u32, 0x0100u32);
+    reg(&mut b, 0x09Cu32, 0x0040u32);
+    blit(&mut b, 4u32, 4u32);
+    same(0x2000u32, b.peek16(0xDFF002u32) & 0x6000u32);
+    same(0x0040u32, b.custom.intreq & 0x0040u32);
+    // Without a destination the flag still works.
+    reg(&mut b, 0x040u32, 0x08F0u32);
+    blit(&mut b, 4u32, 4u32);
+    same(0u32, b.peek16(0xDFF002u32) & 0x2000u32);
+}
+
+// ---- lines ----
+
+
+fn dot(b: &mut Bus, x: i64, y: i64) -> i32 {
+    return i32((b.peek16(0x10000u32 + u32(y * 8 + x / 16 * 2)) >> u32(15 - x % 16)) & 1u32);
+}
+
+fn clear(b: &mut Bus) -> void {
+    var at: u32 = 0u32;
+    while at < 512u32 {
+        b.poke16(0x10000u32 + at, 0u32);
+        at += 2u32;
+    }
+}
+
+// Set up a line the way the Hardware Reference Manual describes and draw it.
+fn draw_line(b: &mut Bus, x1: i64, y1: i64, x2: i64, y2: i64, more: u32) -> void {
+    var dx: i64 = x2 - x1;
+    var dy: i64 = y2 - y1;
+    let left: bool = dx < 0;
+    let up: bool = dy < 0;
+    dx = left ? -dx : dx;
+    dy = up ? -dy : dy;
+    var control: u32 = 1u32 | more;
+    var major: i64 = dx;
+    var minor: i64 = dy;
+    if dx >= dy {
+        control = control | 0x10u32 | (up ? 8u32 : 0u32) | (left ? 4u32 : 0u32);
+    } else {
+        control = control | (left ? 8u32 : 0u32) | (up ? 4u32 : 0u32);
+        major = dy;
+        minor = dx;
+    }
+    let error: i64 = 4 * minor - 2 * major;
+    if error < 0 {
+        control = control | 0x40u32;
+    }
+    let addr: u32 = 0x10000u32 + u32(y1 * 8 + x1 / 16 * 2);
+    b.poke16(0xDFF040u32, (u32(x1 % 16) << 12) | 0x0BCAu32);
+    b.poke16(0xDFF042u32, control);
+    b.poke16(0xDFF044u32, 0xFFFFu32);
+    b.poke16(0xDFF046u32, 0xFFFFu32);
+    b.poke16(0xDFF052u32, u32(error & 0xFFFF));
+    b.poke16(0xDFF062u32, u32((4 * minor) & 0xFFFF));
+    b.poke16(0xDFF064u32, u32((4 * (minor - major)) & 0xFFFF));
+    b.poke16(0xDFF060u32, 8u32);
+    b.poke16(0xDFF066u32, 8u32);
+    b.poke16(0xDFF074u32, 0x8000u32);
+    b.poke16(0xDFF072u32, 0xFFFFu32);
+    pointer(&mut b, 0x048u32, addr);
+    pointer(&mut b, 0x054u32, addr);
+    blit(&mut b, 2u32, u32(major + 1));
+}
+
+#[test]
+fn test_lines_in_all_directions() -> void {
+    var b: Bus = machine();
+    let ends: list<i64> = [60, 32, 60, 40, 50, 60, 36, 62, 32, 62, 28, 60, 10, 55, 2, 40,
+                           2, 32, 3, 25, 12, 5, 30, 1, 32, 2, 35, 3, 55, 9, 61, 28];
+    var k: i64 = 0;
+    while k < 32 {
+        clear(&mut b);
+        let x2: i64 = ends[k];
+        let y2: i64 = ends[k + 1];
+        draw_line(&mut b, 32, 32, x2, y2, 0u32);
+        // Every point is within half a pixel of the ideal line, one per major step.
+        let dx: i64 = x2 - 32;
+        let dy: i64 = y2 - 32;
+        let wide: i64 = dx < 0 ? -dx : dx;
+        let high: i64 = dy < 0 ? -dy : dy;
+        let major: i64 = wide > high ? wide : high;
+        var count: i64 = 0;
+        var y: i64 = 0;
+        while y < 64 {
+            var x: i64 = 0;
+            while x < 64 {
+                if dot(&mut b, x, y) != 0 {
+                    count += 1;
+                    let off: i64 = (x - 32) * dy - (y - 32) * dx;
+                    expect_true(2 * off <= major && -2 * off <= major);
+                }
+                x += 1;
+            }
+            y += 1;
+        }
+        expect_eq_i64(major + 1, count);
+        expect_eq_i32(1, dot(&mut b, 32, 32));
+        expect_eq_i32(1, dot(&mut b, x2, y2));
+        k += 2;
+    }
+}
+
+#[test]
+fn test_single_dot_lines_have_one_pixel_per_row() -> void {
+    var b: Bus = machine();
+    clear(&mut b);
+    draw_line(&mut b, 5, 10, 60, 20, 2u32);
+    var y: i64 = 10;
+    while y <= 20 {
+        var count: i32 = 0;
+        var x: i64 = 0;
+        while x < 64 {
+            count += dot(&mut b, x, y);
+            x += 1;
+        }
+        expect_eq_i32(1, count);
+        y += 1;
+    }
+}
+
+#[test]
+fn test_line_texture() -> void {
+    var b: Bus = machine();
+    clear(&mut b);
+    // The pattern is used from bit 0, then from bit 15 downwards.
+    draw_line(&mut b, 0, 0, 0, 0, 0u32);
+    b.poke16(0xDFF040u32, 0x0BCAu32);
+    b.poke16(0xDFF042u32, 0x0051u32);
+    b.poke16(0xDFF052u32, u32((-62) & 0xFFFF));
+    b.poke16(0xDFF062u32, 0u32);
+    b.poke16(0xDFF064u32, u32((-124) & 0xFFFF));
+    b.poke16(0xDFF072u32, 0xF0F0u32);
+    pointer(&mut b, 0x048u32, 0x10000u32);
+    pointer(&mut b, 0x054u32, 0x10000u32);
+    blit(&mut b, 2u32, 32u32);
+    same(0x7878u32, b.peek16(0x10000u32) & 0x7FFFu32);
+    same(0x7878u32, b.peek16(0x10002u32));
+}
+
+// ---- time and the bus ----
+
+#[test]
+fn test_cycles_per_word() -> void {
+    let slots: list<i64> = [2, 2, 2, 3, 3, 3, 3, 4, 2, 2, 2, 3, 3, 3, 3, 4];
+    var used: i64 = 0;
+    while used < 16 {
+        var b: Bus = machine();
+        reg(&mut b, 0x040u32, u32(used) << 8);
+        // Two cycles per slot, and one more slot for the last write.
+        let last: i64 = used % 2 != 0 ? 2 : 0;
+        expect_eq_i64(20 * slots[used] * 2 + last, blit(&mut b, 5u32, 4u32));
+        used += 1;
+    }
+}
+
+#[test]
+fn test_cpu_shares_the_bus() -> void {
+    // A blit from A, B and C to D uses every slot. The CPU gets one after three.
+    var b: Bus = machine();
+    reg(&mut b, 0x040u32, 0x0FF0u32);
+    while b.beam_h() != 8u32 {
+        b.idle(2u32);
+    }
+    reg(&mut b, 0x058u32, 0x0414u32);
+    // Past the first word, which leaves out the write.
+    b.idle(16u32);
+    var start: i64 = b.cycles;
+    b.read16(0x6000u32, 5u32);
+    expect_eq_i64(4 + 6, b.cycles - start);
+    // With BLTPRI it has to wait for the end.
+    reg(&mut b, 0x096u32, 0x8400u32);
+    b.read16(0x6000u32, 5u32);
+    expect_false(b.custom.blit.busy);
+}
+
+#[test]
+fn test_no_dma_no_progress() -> void {
+    var b: Bus = machine();
+    reg(&mut b, 0x096u32, 0x0040u32);
+    reg(&mut b, 0x058u32, 0x0041u32);
+    b.idle(1000u32);
+    same(0x4000u32, b.peek16(0xDFF002u32) & 0x4000u32);
+    reg(&mut b, 0x096u32, 0x8040u32);
+    b.idle(20u32);
+    same(0u32, b.peek16(0xDFF002u32) & 0x4000u32);
+}
+
+#[test]
+fn test_copper_can_wait_for_the_blitter() -> void {
+    var b: Bus = machine();
+    // Red once the blit is done, although line 0 was reached long before.
+    b.poke16(0x800u32, 0x0001u32);
+    b.poke16(0x802u32, 0x0000u32);
+    b.poke16(0x804u32, 0x0180u32);
+    b.poke16(0x806u32, 0x0F00u32);
+    b.poke16(0x808u32, 0xFFFFu32);
+    b.poke16(0x80Au32, 0xFFFEu32);
+    pointer(&mut b, 0x080u32, 0x800u32);
+    reg(&mut b, 0x040u32, 0x09F0u32);
+    reg(&mut b, 0x058u32, 0x4014u32);
+    reg(&mut b, 0x088u32, 0u32);
+    reg(&mut b, 0x096u32, 0x8080u32);
+    while b.custom.blit.busy {
+        same(0u32, b.custom.colors[0] & 0xFFFFFFu32);
+        b.idle(2u32);
+    }
+    b.idle(40u32);
+    same(0xFF0000u32, b.custom.colors[0] & 0xFFFFFFu32);
+}

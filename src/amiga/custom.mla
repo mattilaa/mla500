@@ -1,16 +1,19 @@
 /// \file custom.mla
-/// \brief Custom chips (DFF000): registers, interrupts, beam, copper, bitplanes and colours.
+/// \brief Custom chips (DFF000): registers, interrupts, beam, copper, blitter slots,
+/// bitplanes and colours.
 ///
 /// A raster line is 227 colour clocks (two CPU cycles each), and the chip bus serves one
 /// access per colour clock. `tick` runs one: a DMA slot, then four high resolution pixels.
-/// `slot_taken` tells the CPU which slots it has to wait for. Disk, audio, sprite and
-/// blitter DMA are not emulated yet.
+/// `slot_taken` tells the CPU which slots it has to wait for. Disk, audio and
+/// sprite DMA are not emulated yet.
 ///
 /// Pictures are 720 x 288 pixels per field, 0xAARRGGBB, starting 20 low resolution pixels
 /// left of and 19 lines above a standard display window. Low resolution pixels are doubled.
 
 mod amiga::sys;
+mod amiga::blitter;
 use amiga::sys::*;
+use amiga::blitter::*;
 
 pub struct Custom {
     var regs: fixedarray<u16, 256>;
@@ -33,8 +36,10 @@ pub struct Custom {
 
     // Chip RAM, owned by the bus.
     var chip: ptr<u8>;
-    // Colour clock that `tick` will run next.
+    // Colour clock that `tick` will run next, and whether the CPU has it.
     var h: u32;
+    var cpu_slot: bool;
+    var blit: Blitter;
 
     // Copper: 0 stopped, 1 fetching the first word, 2 the second, 3 waiting, 4 waking up.
     var copper_state: u32;
@@ -56,6 +61,7 @@ pub struct Custom {
 impl Custom {
     pub fn power_on(self: &mut Self, chip: ptr<u8>) -> void {
         self.chip = chip;
+        self.blit.power_on(chip);
         unsafe {
             self.picture = ptr_from_address<u32>(ptr_address(alloc_bytes(720 * 288 * 4)));
             self.shown = ptr_from_address<u32>(ptr_address(alloc_bytes(720 * 288 * 4)));
@@ -76,6 +82,7 @@ impl Custom {
         self.cia_lines = 0u32;
         self.ipl = 0u32;
         self.copper_state = 0u32;
+        self.blit.reset();
         k = 0;
         while k < 32 {
             self.set_color(k, 0u32);
@@ -159,6 +166,10 @@ impl Custom {
     /// @brief Run one colour clock. Returns 1 at the end of a line, 2 at the end of a frame.
     pub fn tick(self: &mut Self) -> u32 {
         let h: u32 = self.h;
+        unlikely if self.blit.busy {
+            self.run_blitter(h);
+        }
+        self.cpu_slot = false;
         let plane: u32 = self.plane_slot(h);
         if plane != 0u32 {
             self.fetch_plane(plane, h);
@@ -185,6 +196,29 @@ impl Custom {
         return (u32(self.regs[reg / 2]) << 16) | u32(self.regs[reg / 2 + 1]);
     }
 
+    // ---- blitter ----
+
+    fn blitter_enabled(self: &Self) -> bool {
+        return self.blit.busy && (self.regs[0x096 / 2] & 0x0240u16) == 0x0240u16;
+    }
+
+    // The blitter gets the slots that no other DMA and not the CPU uses.
+    fn run_blitter(self: &mut Self, h: u32) -> void {
+        if !self.blitter_enabled() || (self.blit.needs_bus() && (self.cpu_slot || self.slot_taken(h))) {
+            return;
+        }
+        if self.blit.step() {
+            self.request_interrupt(0x0040u32);
+        }
+    }
+
+    /// @brief True if the CPU, which has waited for `waited` slots, has to leave the next
+    /// one to the blitter. Without BLTPRI it gets a turn after three.
+    pub fn blitter_first(self: &Self, waited: i32) -> bool {
+        return self.blitter_enabled() && self.blit.needs_bus()
+            && (waited < 3 || (self.regs[0x096 / 2] & 0x0400u16) != 0u16);
+    }
+
     // ---- copper ----
 
     fn copper_jump(self: &mut Self, location: i64) -> void {
@@ -202,8 +236,12 @@ impl Custom {
         return word;
     }
 
-    /// @brief Compare the beam with a WAIT or SKIP position. The blitter is always finished.
+    /// @brief Compare the beam with a WAIT or SKIP position, which can also require that the
+    /// blitter has finished.
     fn copper_reached(self: &Self, h: u32) -> bool {
+        if self.blit.busy && (self.copper_second & 0x8000u32) == 0u32 {
+            return false;
+        }
         let mask: u32 = (self.copper_second & 0x7FFEu32) | 0x8000u32;
         let beam: u32 = (((self.line & 255u32) << 8) | h) & mask;
         return beam >= (self.copper_first & mask & 0xFFFEu32);
@@ -450,7 +488,10 @@ impl Custom {
     pub fn read(self: &Self, offset: u32, h: u32) -> u32 {
         let reg: u32 = offset & 510u32;
         switch reg {
-            case 0x002u32: { return u32(self.regs[0x096 / 2]); } // DMACONR
+            case 0x002u32: { // DMACONR
+                return (u32(self.regs[0x096 / 2]) & 0x07FFu32) | (self.blit.busy ? 0x4000u32 : 0u32)
+                    | (self.blit.zero ? 0x2000u32 : 0u32);
+            }
             case 0x004u32: { // VPOSR: long frame, OCS PAL Agnus (ID 0), V8
                 return (self.long_frame ? 0x8000u32 : 0u32) | (self.line >> 8);
             }
@@ -503,6 +544,9 @@ impl Custom {
             }
             default: {
                 self.regs[index] = u16(value);
+                if reg >= 0x040u32 && reg < 0x080u32 {
+                    self.blit.write(reg, value);
+                }
                 if reg >= 0x180u32 && reg < 0x1C0u32 {
                     self.set_color(index - 0xC0, value & 0xFFFu32);
                 }
