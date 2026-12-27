@@ -1,0 +1,43 @@
+/// \file words_tests.mla
+/// \brief Command words, numbers and the keys for characters.
+
+mod std::testing;
+mod std::strbuf;
+mod control::words;
+use std::testing::*;
+use control::words::*;
+
+#[test]
+fn test_words() -> void {
+    expect_true(same_text(word("insert\tdf0\ta file.adf", 2), "a file.adf"));
+    expect_true(same_text(word("insert\tdf0", 0), "insert"));
+    expect_true(same_text(word("insert\tdf0", 2), ""));
+    expect_true(same_text(part("ctrl+c", 1, 43), "c"));
+}
+
+#[test]
+fn test_numbers() -> void {
+    expect_eq_i64(120, whole_number("120", 0, 200));
+    expect_eq_i64(-15, whole_number("-15", -100, 100));
+    expect_eq_i64(-1, whole_number("201", 0, 200));
+    expect_eq_i64(-1, whole_number("", 0, 200));
+    expect_eq_i64(-1, whole_number("1x", 0, 200));
+    expect_eq_i64(-101, whole_number("-", -100, 100));
+}
+
+#[test]
+fn test_keys() -> void {
+    // a, A, 1, !, backslash, |, quote, z, ?, return
+    let characters: list<i32> = [97, 65, 49, 33, 92, 124, 34, 122, 63, 10];
+    let codes: list<i32> = [0x20, 0x120, 0x01, 0x101, 0x0D, 0x10D, 0x12A, 0x31, 0x13A, 0x44];
+    var k: i64 = 0;
+    while k < 10 {
+        expect_eq_i32(codes[k], character_key(characters[k]));
+        k += 1;
+    }
+    expect_eq_i32(-1, character_key(228));
+    expect_eq_i32(0x59, named_key("f10"));
+    expect_eq_i32(0x67, named_key("ramiga"));
+    expect_eq_i32(0x33, named_key("c"));
+    expect_eq_i32(-1, named_key("nosuchkey"));
+}

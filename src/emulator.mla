@@ -1,0 +1,161 @@
+/// \file emulator.mla
+/// \brief The running machine: main loop, tracing and screenshots.
+
+mod std::strbuf;
+mod amiga::sys;
+mod amiga::bus;
+mod amiga::custom;
+mod amiga::floppy;
+mod amiga::input;
+mod m68k::cpu;
+mod m68k::ea;
+mod m68k::decode;
+mod video::pacing;
+mod video::keys;
+mod video::shader;
+mod video::screen;
+mod control::words;
+mod control::socket;
+mod control::commands;
+mod machine;
+use std::strbuf::len;
+use amiga::sys::*;
+use amiga::bus::*;
+use amiga::custom::*;
+use amiga::floppy::*;
+use amiga::input::*;
+use m68k::cpu::*;
+use m68k::ea::*;
+use m68k::decode::*;
+use video::pacing::*;
+use video::screen::*;
+use control::socket::*;
+use control::commands::*;
+use machine::*;
+
+fn print_state(cpu: &Cpu) -> void {
+    var line: str8 = format!("{} {} sr={}", hex(cpu.pc - 4u32, 6), hex(cpu.ir, 4), hex(cpu.sr, 4));
+    var k: i64 = 0;
+    while k < 16 {
+        line = format!("{} {}{}={}", line, k < 8 ? "d" : "a", k & 7, hex(cpu.r[k], 8));
+        k += 1;
+    }
+    println!("{} cycles={}", line, cpu.bus.cycles);
+}
+
+impl Machine {
+    pub fn trace(self: &mut Self, count: i64) -> i32 {
+        println!("reset: pc={} ssp={}", hex(self.cpu.pc - 4u32, 6), hex(self.cpu.r[15], 8));
+        var n: i64 = 0;
+        while n < count && !self.cpu.halted {
+            print_state(&self.cpu);
+            self.cpu.step();
+            n += 1;
+        }
+        return self.halted();
+    }
+
+    pub fn screenshot(self: &mut Self, look: Look, path: str8, frames: i64, height: i64) -> i32 {
+        var screen: Screen {};
+        // The width of the 4:3 picture (see Screen::draw), so there are no borders.
+        let width: i32 = i32(f64(height) * (4.0 / 3.0) * 720.0 / 737.8 + 0.5);
+        var problem: str8 = screen.open_offscreen(look, width, i32(height));
+        if len(problem) == 0 {
+            var n: i64 = 0;
+            while n < frames {
+                self.run_frame();
+                n += 1;
+            }
+            screen.upload(&self.cpu.bus.custom);
+            screen.draw(1.0);
+            problem = screen.save(path);
+        }
+        if len(problem) > 0 {
+            eprintln!("error: {}", problem);
+            return 1;
+        }
+        screen.close();
+        return self.halted();
+    }
+
+    // Answer mla500cli, one command per refresh. Never waits for it.
+    fn take_commands(self: &mut Self, screen: &mut Screen) -> void {
+        if !self.caller.is_open() {
+            self.caller.fd = self.server.answer();
+            self.caller_since = monotonic_ns();
+            if !self.caller.is_open() {
+                return;
+            }
+        }
+        let going: bool = self.caller.fill(0);
+        if self.caller.has_line() {
+            let reply: str8 = self.command(&mut screen, self.caller.text());
+            self.caller.say(reply);
+            self.caller.hang_up();
+        } else if !going || monotonic_ns() - self.caller_since > 2000000000 {
+            self.caller.hang_up();
+        }
+    }
+
+    pub fn play(self: &mut Self, look: Look, fullscreen: bool, headless: bool, lock: bool, stats: bool) -> i32 {
+        var screen: Screen {};
+        let problem: str8 = headless ? screen.open_offscreen(look, 750, 576) : screen.open_window(look, fullscreen);
+        if len(problem) > 0 {
+            eprintln!("error: {}", problem);
+            return 1;
+        }
+        var pacer: Pacer = Pacer::new(screen.refresh_rate(), lock);
+        var refreshes: i64 = 0;
+        var frames: i64 = 0;
+        var busy: i64 = 0;
+        var since: i64 = monotonic_ns();
+        while screen.open && !self.cpu.halted {
+            screen.poll(&mut self.cpu.bus.custom.input);
+            if screen.reset_wanted {
+                screen.reset_wanted = false;
+                self.cpu.reset();
+            }
+            if len(screen.dropped) > 0 {
+                let trouble: str8 = self.cpu.bus.custom.disk.drives[0].insert(screen.dropped);
+                if len(trouble) > 0 {
+                    eprintln!("error: {}: {}", screen.dropped, trouble);
+                }
+                screen.dropped = "";
+            }
+            self.take_commands(&mut screen);
+            let begin: i64 = monotonic_ns();
+            var count: i64 = self.paused ? 0 : pacer.next();
+            while count > 0 {
+                self.run_frame();
+                screen.upload(&self.cpu.bus.custom);
+                frames += 1;
+                count -= 1;
+            }
+            screen.draw(self.paused ? 1.0 : pacer.weight());
+            busy += monotonic_ns() - begin;
+            screen.present();
+            if screen.visible() {
+                pacer.measure(monotonic_ns(), lock);
+            } else {
+                // Presenting does not wait for a covered window.
+                pacer.measure(0, lock);
+                screen.wait(pacer.refresh);
+            }
+            refreshes += 1;
+            let now: i64 = monotonic_ns();
+            if stats && now - since >= 1000000000 {
+                let seconds: f64 = f64(now - since) / 1000000000.0;
+                println!("{:.1f} refreshes/s, {:.1f} Amiga frames/s ({}), {:.1f} ms work per refresh",
+                         f64(refreshes) / seconds, f64(frames) / seconds,
+                         pacer.locked ? "locked" : "blended",
+                         f64(busy) / f64(refreshes) / 1000000.0);
+                since = now;
+                refreshes = 0;
+                frames = 0;
+                busy = 0;
+            }
+        }
+        screen.close();
+        return self.halted();
+    }
+}

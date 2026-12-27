@@ -47,6 +47,7 @@ function(mla500_program name entry)
 endfunction()
 
 mla500_program(mla500 "${MLA500_SRC}/main.mla" ${MLA500_SDL_FLAGS})
+mla500_program(mla500cli "${MLA500_SRC}/cli.mla")
 
 enable_testing()
 add_subdirectory(tests)

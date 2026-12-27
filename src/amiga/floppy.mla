@@ -1,5 +1,5 @@
 /// \file floppy.mla
-/// \brief Floppy drive DF0 and Paula's disk controller, reading ADF images.
+/// \brief Floppy drives DF0-DF3 and Paula's disk controller, reading ADF images.
 ///
 /// The disk turns at 300 rpm: four bytes of MFM data pass the head in every raster line and
 /// a track is 12500 bytes. Tracks are encoded from the image when the head reaches them, so
@@ -9,123 +9,89 @@
 mod amiga::sys;
 use amiga::sys::*;
 
-pub struct Floppy {
+pub struct Drive {
+    // DF0 is built in; the others are plugged in from outside.
+    var connected: bool;
     var image: ptr<u8>;
     var inserted: bool;
+    var path: str8;
     // Set when a disk is removed or inserted, until the head steps with a disk in.
     var changed: bool;
-
-    // Drive control lines, as last written to CIA-B port B (active low).
-    var lines: u32;
     var motor: bool;
     // Raster lines since the motor started. The drive is ready after about 0.4 seconds.
     var spinning: u32;
     var cylinder: u32;
-
     // MFM words of the track under the head, and which one that is.
     // A buffer of its own: mlang takes minutes to compile structures with large arrays.
     var track: ptr<u16>;
     var track_number: u32;
-    // Byte position under the head. The word being read is complete at every second one.
-    var position: u32;
-    var index_pulse: bool;
-
-    // Controller
-    var pointer: u32;
-    var length: u32;
-    var length_armed: bool;
-    var dma: bool;
-    var writing: bool;
-    var synced: bool;
-    var queue: fixedarray<u16, 4>;
-    var queued: u32;
-    var data: u32;
-    var byte_ready: bool;
-    var sync_match: bool;
-    // The motor or the controller is on, so `run` has to be called.
-    var active: bool;
 };
 
-impl Floppy {
+impl Drive {
     pub fn power_on(self: &mut Self) -> void {
         unsafe {
             self.track = ptr_from_address<u16>(ptr_address(alloc_bytes(12500)));
         }
         self.track_number = 0xFFFFu32;
-        self.lines = 255u32;
         self.changed = true;
+        self.path = "";
     }
 
-    /// @brief RESET line: stops the controller. The drive keeps its state.
-    pub fn reset(self: &mut Self) -> void {
-        self.dma = false;
-        self.length_armed = false;
-        self.queued = 0u32;
-        self.active = self.motor;
-    }
-
-    /// @brief Insert an 880 KB ADF image. Returns an error message or "".
+    /// @brief Insert an 880 KB ADF image. Returns an error message or "". On an error the
+    /// disk that was in the drive stays there.
     pub fn insert(self: &mut Self, path: str8) -> str8 {
         let buffer: ptr<u8> = alloc_bytes(901121);
         let size: i64 = read_file(path, buffer, 901121);
-        if size < 0 {
-            return "cannot open the file";
-        }
         if size != 901120 {
-            return "not an 880 KB ADF disk image";
+            free_bytes(buffer);
+            return size < 0 ? "cannot open the file" : "not an 880 KB ADF disk image";
+        }
+        if self.inserted {
+            free_bytes(self.image);
         }
         self.image = buffer;
         self.inserted = true;
         self.changed = true;
         self.track_number = 0xFFFFu32;
+        self.path = path;
         return "";
     }
 
-    // ---- drive ----
-
-    fn selected(self: &Self) -> bool {
-        return (self.lines & 8u32) == 0u32;
+    pub fn eject(self: &mut Self) -> void {
+        if self.inserted {
+            free_bytes(self.image);
+        }
+        self.inserted = false;
+        self.changed = true;
+        self.track_number = 0xFFFFu32;
+        self.path = "";
     }
 
-    /// @brief CIA-B port B: motor 7, select DF3-DF0 6-3, side 2, direction 1, step 0.
-    pub fn control(self: &mut Self, value: u32) -> void {
-        let before: u32 = self.lines;
-        self.lines = value;
-        if !self.selected() {
-            return;
+    fn set_motor(self: &mut Self, on: bool) -> void {
+        if on && !self.motor {
+            self.spinning = 0u32;
         }
-        // The drive takes over the motor line at the moment it is selected.
-        if (before & 8u32) != 0u32 {
-            let motor: bool = (value & 0x80u32) == 0u32;
-            if motor && !self.motor {
-                self.spinning = 0u32;
-            }
-            self.motor = motor;
-            self.active = self.motor || self.dma;
+        self.motor = on;
+    }
+
+    fn step_head(self: &mut Self, inwards: bool) -> void {
+        if inwards {
+            self.cylinder += self.cylinder < 81u32 ? 1u32 : 0u32;
+        } else {
+            self.cylinder -= self.cylinder > 0u32 ? 1u32 : 0u32;
         }
-        // The head moves when the step line goes high.
-        if (before & 1u32) == 0u32 && (value & 1u32) != 0u32 {
-            if (value & 2u32) == 0u32 {
-                self.cylinder += self.cylinder < 81u32 ? 1u32 : 0u32;
-            } else {
-                self.cylinder -= self.cylinder > 0u32 ? 1u32 : 0u32;
-            }
-            if self.inserted {
-                self.changed = false;
-            }
+        if self.inserted {
+            self.changed = false;
         }
     }
 
-    /// @brief CIA-A port A bits that the drive pulls low: ready 5, track 0 4, write
-    /// protected 3, disk changed 2.
-    pub fn pulled_low(self: &Self) -> u32 {
-        if !self.selected() {
-            return 0u32;
-        }
-        return (self.motor && self.inserted && self.spinning > 6000u32 ? 0x20u32 : 0u32)
-            | (self.cylinder == 0u32 ? 0x10u32 : 0u32)
-            | (self.inserted ? 0x08u32 : 0u32)
-            | (self.changed ? 0x04u32 : 0u32);
+    // CIA-A port A bits this drive pulls low when selected.
+    fn status(self: &Self, external: bool) -> u32 {
+        // With the motor off, external drives send their type on the ready line: all ones,
+        // which is low, for a 3.5 inch drive.
+        let ready: bool = self.motor ? self.inserted && self.spinning > 6000u32 : external;
+        return (ready ? 0x20u32 : 0u32) | (self.cylinder == 0u32 ? 0x10u32 : 0u32)
+            | (self.inserted ? 0x08u32 : 0u32) | (self.changed ? 0x04u32 : 0u32);
     }
 
     // ---- MFM ----
@@ -223,17 +189,141 @@ impl Floppy {
         // The gap follows the last data bit.
         self.put(11 * 544, 0u32);
     }
+}
+
+pub struct Floppy {
+    var drives: fixedarray<Drive, 4>;
+    // Drive control lines, as last written to CIA-B port B (active low).
+    var lines: u32;
+    // Byte position under the heads: all disks turn together. The word being read is
+    // complete at every second one.
+    var position: u32;
+    var index_pulse: bool;
+
+    // Controller
+    var pointer: u32;
+    var length: u32;
+    var length_armed: bool;
+    var dma: bool;
+    var writing: bool;
+    var synced: bool;
+    var queue: fixedarray<u16, 4>;
+    var queued: u32;
+    var data: u32;
+    var byte_ready: bool;
+    var sync_match: bool;
+    // The motor or the controller is on, so `run` has to be called.
+    var active: bool;
+};
+
+impl Floppy {
+    pub fn power_on(self: &mut Self) -> void {
+        var n: i64 = 0;
+        while n < 4 {
+            self.drives[n].power_on();
+            n += 1;
+        }
+        self.drives[0].connected = true;
+        self.lines = 255u32;
+    }
+
+    /// @brief RESET line: stops the controller. The drives keep their state.
+    pub fn reset(self: &mut Self) -> void {
+        self.dma = false;
+        self.length_armed = false;
+        self.queued = 0u32;
+        self.update_active();
+    }
+
+    // ---- drives ----
+
+    fn update_active(self: &mut Self) -> void {
+        self.active = self.dma || self.drives[0].motor || self.drives[1].motor || self.drives[2].motor
+            || self.drives[3].motor;
+    }
+
+    fn selected(self: &Self, n: i64) -> bool {
+        return self.drives[n].connected && ((self.lines >> u32(n + 3)) & 1u32) == 0u32;
+    }
+
+    /// @brief Plug in or unplug an external drive (1-3). Unplugging takes its disk along.
+    pub fn connect(self: &mut Self, n: i64, on: bool) -> void {
+        self.drives[n].connected = on;
+        if !on {
+            self.drives[n].eject();
+            self.drives[n].set_motor(false);
+            self.update_active();
+        }
+    }
+
+    /// @brief CIA-B port B: motor 7, select DF3-DF0 6-3, side 2, direction 1, step 0.
+    pub fn control(self: &mut Self, value: u32) -> void {
+        let before: u32 = self.lines;
+        self.lines = value;
+        // The head moves when the step line goes high.
+        let step: bool = (before & 1u32) == 0u32 && (value & 1u32) != 0u32;
+        var n: i64 = 0;
+        while n < 4 {
+            if self.selected(n) {
+                // A drive takes over the motor line at the moment it is selected.
+                if ((before >> u32(n + 3)) & 1u32) != 0u32 {
+                    self.drives[n].set_motor((value & 0x80u32) == 0u32);
+                }
+                if step {
+                    self.drives[n].step_head((value & 2u32) == 0u32);
+                }
+            }
+            n += 1;
+        }
+        self.update_active();
+    }
+
+    /// @brief CIA-A port A bits that the selected drives pull low: ready 5, track 0 4, write
+    /// protected 3, disk changed 2.
+    pub fn pulled_low(self: &Self) -> u32 {
+        var bits: u32 = 0u32;
+        var n: i64 = 0;
+        while n < 4 {
+            if self.selected(n) {
+                bits = bits | self.drives[n].status(n > 0);
+            }
+            n += 1;
+        }
+        return bits;
+    }
+
+    /// @brief Call once per raster line while a motor is on.
+    pub fn next_line(self: &mut Self) -> void {
+        var n: i64 = 0;
+        while n < 4 {
+            self.drives[n].spinning += self.drives[n].motor ? 1u32 : 0u32;
+            n += 1;
+        }
+    }
+
+    // Drive whose disk is being read, or -1.
+    fn reading(self: &Self) -> i64 {
+        var n: i64 = 0;
+        while n < 4 {
+            if self.selected(n) && self.drives[n].motor && self.drives[n].inserted {
+                return n;
+            }
+            n += 1;
+        }
+        return -1;
+    }
 
     // The word that ends at the current position. Without a turning disk there are no bits.
     fn word_under_head(self: &mut Self) -> u32 {
-        if !self.selected() || !self.motor || !self.inserted {
+        let n: i64 = self.reading();
+        if n < 0 {
             return 0u32;
         }
-        let number: u32 = self.cylinder * 2u32 + ((self.lines & 4u32) == 0u32 ? 1u32 : 0u32);
-        if number != self.track_number {
-            self.encode_track(number);
+        let number: u32 = self.drives[n].cylinder * 2u32 + ((self.lines & 4u32) == 0u32 ? 1u32 : 0u32);
+        if number != self.drives[n].track_number {
+            self.drives[n].encode_track(number);
         }
-        return self.word_at(i64(self.position >> 1));
+        return self.drives[n].word_at(i64(self.position >> 1));
     }
 
     // ---- controller ----
@@ -254,7 +344,7 @@ impl Floppy {
             self.queued = 0u32;
             self.length_armed = false;
         }
-        self.active = self.motor || self.dma;
+        self.update_active();
     }
 
     /// @brief DSKBYTR: the latest byte, with a flag that is cleared by reading.
@@ -281,7 +371,7 @@ impl Floppy {
         self.position += 1u32;
         if self.position >= 12500u32 {
             self.position = 0u32;
-            self.index_pulse = self.selected() && self.motor;
+            self.index_pulse = self.reading() >= 0;
         }
         if second && self.dma {
             // The sync word that starts a transfer is not part of it.
@@ -320,7 +410,7 @@ impl Floppy {
         }
         self.dma = false;
         self.queued = 0u32;
-        self.active = self.motor;
+        self.update_active();
         return true;
     }
 }

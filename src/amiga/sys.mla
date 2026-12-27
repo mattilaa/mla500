@@ -4,15 +4,24 @@
 mod std::strbuf;
 
 extern fn calloc(count: i64, size: i64) -> ptr<u8>;
+extern fn strndup(text: ptr<u8>, size: i64) -> str8;
+extern fn fflush(stream: ptr<u8>) -> i32;
+extern fn free(buf: ptr<u8>) -> void;
 extern fn fopen(path: str8, mode: str8) -> ptr<void>;
 extern fn fread(buf: ptr<u8>, size: i64, count: i64, stream: ptr<void>) -> i64;
 extern fn fclose(stream: ptr<void>) -> i32;
 extern fn clock_gettime(clock_id: i32, ts: ptr<i64>) -> i32;
 
-/// @brief Allocate `count` zeroed bytes. Buffers live as long as the program.
+/// @brief Allocate `count` zeroed bytes. Most live as long as the program.
 pub fn alloc_bytes(count: i64) -> ptr<u8> {
     unsafe {
         return calloc(count, 1);
+    }
+}
+
+pub fn free_bytes(buf: ptr<u8>) -> void {
+    unsafe {
+        free(buf);
     }
 }
 
@@ -37,6 +46,20 @@ pub fn monotonic_ns() -> i64 {
         clock_gettime(6, &mut ts[0]);
     }
     return ts[0] * 1000000000 + ts[1];
+}
+
+/// @brief A string of the `size` bytes at `from`.
+pub fn text_from(from: ptr<u8>, size: i64) -> str8 {
+    unsafe {
+        return strndup(from, size);
+    }
+}
+
+/// @brief Write out what has been printed so far.
+pub fn flush_output() -> void {
+    unsafe {
+        fflush(ptr_from_address<u8>(0u64));
+    }
 }
 
 fn hex_digit(value: u32) -> str8 {

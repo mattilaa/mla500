@@ -142,6 +142,12 @@ impl Bus {
                 }
                 self.sync_cias();
                 self.cia_b.tod_pulse();
+                let key: i32 = self.custom.input.next_key();
+                if key >= 0 {
+                    // The keyboard fills the serial data register of CIA-A.
+                    self.cia_a.regs[12] = u8(key);
+                    self.cia_a.icr = self.cia_a.icr | 8u32;
+                }
                 if ended == 2u32 {
                     self.cia_a.tod_pulse();
                 }
@@ -207,6 +213,17 @@ impl Bus {
     }
 
     // ---- memory ----
+
+    /// @brief Forget everything in RAM, as when the power is off.
+    pub fn clear_ram(self: &mut Self) -> void {
+        var k: i64 = 0;
+        while k < rom_offset() {
+            unsafe {
+                self.mem[k] = 0u8;
+            }
+            k += 1;
+        }
+    }
 
     /// @brief Install a 256 KB (mirrored) or 512 KB Kickstart image from a file.
     /// Returns an empty string, or the reason it was rejected.
@@ -303,7 +320,7 @@ impl Bus {
         self.sync_cias();
         var value: u32 = high ? self.cia_b.read(reg) : self.cia_a.read(reg);
         if !high && reg == 0 {
-            value = value & ~self.custom.disk.pulled_low();
+            value = value & ~(self.custom.disk.pulled_low() | self.custom.input.pulled_low());
         }
         // Reading ICR releases the interrupt line.
         self.custom.set_cia_lines(self.cia_a.irq(), self.cia_b.irq());
@@ -335,6 +352,10 @@ impl Bus {
             }
             if low && (addr & 0x1000u32) == 0u32 {
                 self.cia_a.write(reg, value);
+                if reg == 14 && (value & 0x40u32) != 0u32 {
+                    // Serial port to output: the handshake for the keyboard.
+                    self.custom.input.acknowledge();
+                }
                 self.update_overlay();
             }
             self.custom.set_cia_lines(self.cia_a.irq(), self.cia_b.irq());

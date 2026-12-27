@@ -1,0 +1,83 @@
+#!/bin/bash
+# Runs mla500 without a window and controls it with mla500cli.
+# usage: cli_test.sh BUILD_DIR
+set -u
+dir=$(mktemp -d /tmp/mla500-test.XXXXXX)
+socket=$dir/socket
+"$1/mla500" --demo --headless --socket "$socket" > "$dir/log" 2>&1 &
+server=$!
+trap 'kill $server 2>/dev/null; rm -rf "$dir"' EXIT
+
+fail() { echo "FAILED: $*"; cat "$dir/log"; exit 1; }
+cli() { "$1/mla500cli" --socket "$socket" "${@:2}" 2>&1; }
+# expect TEXT COMMAND...: the output contains TEXT
+expect() { local out; out=$(cli "$build" "${@:2}"); [[ $out == *"$1"* ]] || fail "${*:2}: got '$out', not '$1'"; }
+works() { local out; out=$(cli "$build" "$@") || fail "$*: $out"; }
+build=$1
+
+for _ in $(seq 100); do
+    [ -S "$socket" ] && break
+    if ! kill -0 $server 2>/dev/null; then
+        # Exit code 77 tells ctest that the test was skipped.
+        grep -qi 'gpu\|metal' "$dir/log" && { echo "no GPU"; cat "$dir/log"; exit 77; }
+        fail "mla500 ended"
+    fi
+    sleep 0.1
+done
+[ "$(stat -f %Lp "$socket")" = 600 ] || fail "others can use the socket"
+
+mkfile -n 901120 "$dir/a disk.adf"
+expect "df0: empty" status
+works insert df0 "$dir/a disk.adf"
+expect "df0: $dir/a disk.adf" status
+expect "not an 880 KB ADF" insert df0 "$1/CMakeCache.txt"
+expect "df0: $dir/a disk.adf" status
+works eject df0
+expect "df0 is empty" eject df0
+expect "df1 is not connected" insert df1 "$dir/a disk.adf"
+works connect df1
+(cd "$dir" && "$(cd "$OLDPWD" && cd "$1" && pwd)/mla500cli" --socket "$socket" insert df1 "a disk.adf") || fail "relative path"
+expect "a disk.adf" status
+works disconnect df1
+expect "df1: not connected" status
+expect "built into" disconnect df0
+
+works plug port1 joystick
+expect "port1: joystick" status
+works joystick port1 up fire
+works joystick tap left
+expect "unknown direction" joystick sideways
+expect "no mouse" mouse click left
+works plug port2 mouse
+works mouse move 10 -10
+works mouse click right
+works unplug port2
+expect "port2: nothing" status
+expect "no joystick" joystick fire
+
+works key ctrl+c
+expect "unknown key" key nosuchkey
+works type 'dir "df0:"\n'
+works pause
+expect "paused" status
+works resume
+works filter raw
+expect "filter: raw" status
+expect "scanlines" set glow 101
+works set brightness 120
+works screenshot "$dir/shot.png"
+[ "$(head -c 4 "$dir/shot.png" | tail -c 3)" = PNG ] || fail "no screenshot"
+expect "unknown command" dance
+
+printf '# a script\nfilter sharp\ninsert df0 "%s"\nstatus\n' "$dir/a disk.adf" | cli "$build" > "$dir/out" || fail "script"
+grep -q 'filter: sharp' "$dir/out" && grep -q 'a disk.adf' "$dir/out" || fail "script output"
+printf 'dance\nfilter raw\n' | cli "$build" > /dev/null && fail "a script goes on after an error"
+expect "filter: sharp" status
+
+works reset
+works power-cycle
+works power-off
+wait $server || fail "exit code"
+[ -e "$socket" ] && fail "the socket is still there"
+expect "no mla500 is listening" status
+echo "all commands work"

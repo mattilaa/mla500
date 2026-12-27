@@ -1,5 +1,5 @@
 /// \file main.mla
-/// \brief mla500 command line and main loop.
+/// \brief mla500 command line.
 
 mod std::argparser;
 mod std::strbuf;
@@ -7,56 +7,28 @@ mod amiga::sys;
 mod amiga::bus;
 mod amiga::custom;
 mod amiga::floppy;
-mod demo;
-mod video::pacing;
-mod video::shader;
-mod video::screen;
+mod amiga::input;
 mod m68k::cpu;
-mod m68k::ea;
-mod m68k::decode;
+mod video::screen;
+mod control::words;
+mod control::socket;
+mod demo;
+mod machine;
+mod emulator;
 use std::argparser::ArgParser;
 use std::argparser::ParseResult;
 use std::strbuf::len;
-use std::strbuf::eq;
-use std::strbuf::byte_at;
 use amiga::sys::*;
 use amiga::bus::*;
+use amiga::custom::*;
 use amiga::floppy::*;
-use demo::*;
-use video::pacing::*;
-use video::screen::*;
 use m68k::cpu::*;
-use m68k::ea::*;
-use m68k::decode::*;
-
-fn print_state(cpu: &Cpu) -> void {
-    var line: str8 = format!("{} {} sr={}", hex(cpu.pc - 4u32, 6), hex(cpu.ir, 4), hex(cpu.sr, 4));
-    var k: i64 = 0;
-    while k < 16 {
-        line = format!("{} {}{}={}", line, k < 8 ? "d" : "a", k & 7, hex(cpu.r[k], 8));
-        k += 1;
-    }
-    println!("{} cycles={}", line, cpu.bus.cycles);
-}
-
-/// @brief Parse a whole number from `low` to `high`, or return -1.
-fn number(text: str8, low: i64, high: i64) -> i64 {
-    let digits: i64 = len(text);
-    if digits == 0 || digits > 9 {
-        return -1;
-    }
-    var value: i64 = 0;
-    var k: i64 = 0;
-    while k < digits {
-        let digit: i64 = i64(byte_at(text, k)) - 48;
-        if digit < 0 || digit > 9 {
-            return -1;
-        }
-        value = value * 10 + digit;
-        k += 1;
-    }
-    return value < low || value > high ? -1 : value;
-}
+use video::screen::*;
+use control::words::*;
+use control::socket::*;
+use demo::*;
+use machine::*;
+use emulator::*;
 
 struct Options {
     var look: Look;
@@ -64,127 +36,25 @@ struct Options {
 };
 
 impl Options {
-    // A percentage option as a fraction. Remembers the first invalid one.
-    fn percent(self: &mut Self, name: str8, text: str8, low: i64, high: i64) -> f32 {
-        let value: i64 = number(text, low, high);
-        if value < 0 && len(self.problem) == 0 {
-            self.problem = format!("--{} must be a whole number from {} to {}", name, low, high);
+    // Remembers the first invalid setting.
+    fn set(self: &mut Self, name: str8, value: str8, range: str8) -> void {
+        if !self.look.set(name, value) && len(self.problem) == 0 {
+            self.problem = format!("--{} must be a whole number from {}", name, range);
         }
-        return f32(f64(value) / 100.0);
-    }
-}
-
-struct Machine {
-    var cpu: Cpu;
-};
-
-impl Machine {
-    /// @brief Run to the end of the current frame.
-    fn run_frame(self: &mut Self) -> void {
-        let frame: i64 = self.cpu.bus.custom.frames;
-        while self.cpu.bus.custom.frames == frame && !self.cpu.halted {
-            self.cpu.step();
-        }
-    }
-
-    fn halted(self: &Self) -> i32 {
-        if self.cpu.halted {
-            eprintln!("error: the CPU halted on a double fault");
-            return 1;
-        }
-        return 0;
-    }
-
-    fn trace(self: &mut Self, count: i64) -> i32 {
-        println!("reset: pc={} ssp={}", hex(self.cpu.pc - 4u32, 6), hex(self.cpu.r[15], 8));
-        var n: i64 = 0;
-        while n < count && !self.cpu.halted {
-            print_state(&self.cpu);
-            self.cpu.step();
-            n += 1;
-        }
-        return self.halted();
-    }
-
-    fn screenshot(self: &mut Self, look: Look, path: str8, frames: i64, height: i64) -> i32 {
-        var screen: Screen {};
-        // The width of the 4:3 picture (see Screen::draw), so there are no borders.
-        let width: i32 = i32(f64(height) * (4.0 / 3.0) * 720.0 / 737.8 + 0.5);
-        var problem: str8 = screen.open_offscreen(look, width, i32(height));
-        if len(problem) == 0 {
-            var n: i64 = 0;
-            while n < frames {
-                self.run_frame();
-                n += 1;
-            }
-            screen.upload(&self.cpu.bus.custom);
-            screen.draw(1.0);
-            problem = screen.save(path);
-        }
-        if len(problem) > 0 {
-            eprintln!("error: {}", problem);
-            return 1;
-        }
-        screen.close();
-        return self.halted();
-    }
-
-    fn play(self: &mut Self, look: Look, fullscreen: bool, lock: bool, stats: bool) -> i32 {
-        var screen: Screen {};
-        let problem: str8 = screen.open_window(look, fullscreen);
-        if len(problem) > 0 {
-            eprintln!("error: {}", problem);
-            return 1;
-        }
-        var pacer: Pacer = Pacer::new(screen.refresh_rate(), lock);
-        var refreshes: i64 = 0;
-        var frames: i64 = 0;
-        var busy: i64 = 0;
-        var since: i64 = monotonic_ns();
-        while screen.open && !self.cpu.halted {
-            screen.poll();
-            let begin: i64 = monotonic_ns();
-            var count: i64 = pacer.next();
-            while count > 0 {
-                self.run_frame();
-                screen.upload(&self.cpu.bus.custom);
-                frames += 1;
-                count -= 1;
-            }
-            screen.draw(pacer.weight());
-            busy += monotonic_ns() - begin;
-            screen.present();
-            if screen.visible() {
-                pacer.measure(monotonic_ns(), lock);
-            } else {
-                // Presenting does not wait for a covered window.
-                pacer.measure(0, lock);
-                screen.wait(pacer.refresh);
-            }
-            refreshes += 1;
-            let now: i64 = monotonic_ns();
-            if stats && now - since >= 1000000000 {
-                let seconds: f64 = f64(now - since) / 1000000000.0;
-                println!("{:.1f} refreshes/s, {:.1f} Amiga frames/s ({}), {:.1f} ms work per refresh",
-                         f64(refreshes) / seconds, f64(frames) / seconds,
-                         pacer.locked ? "locked" : "blended",
-                         f64(busy) / f64(refreshes) / 1000000.0);
-                since = now;
-                refreshes = 0;
-                frames = 0;
-                busy = 0;
-            }
-        }
-        screen.close();
-        return self.halted();
     }
 }
 
 fn main(argc: i32, args: list<str8>) -> i32 {
     static_assert!(macos!() && aarch64!());
-    var ap: ArgParser = ArgParser::new("mla500", "Amiga 500 emulator. In the window, Cmd-F toggles full screen and Cmd-T changes the filter.");
+    var ap: ArgParser = ArgParser::new("mla500", "Amiga 500 emulator. Left Cmd with F: full screen, T: next filter, G: release or capture the mouse, J: arrow keys as joystick, R: reset. Drop an ADF file on the window to change the disk.");
     ap.option("rom", "", "Kickstart ROM image, 256 KB or 512 KB", "");
-    ap.option("df0", "", "Disk in the floppy drive, an 880 KB ADF image", "");
+    ap.option("df0", "", "Disk in the built-in floppy drive, an 880 KB ADF image", "");
+    ap.option("df1", "", "Connect an external drive with this disk in it; also --df2 and --df3", "");
+    ap.option("df2", "", "", "");
+    ap.option("df3", "", "", "");
+    ap.option("drives", "", "Number of connected drives, 1-4", "1");
+    ap.option("socket", "", "Where to listen for mla500cli, or none", "");
+    ap.flag("headless", "", "Run without a window, controlled by mla500cli");
     ap.flag("demo", "", "Run the built-in scrolling demo instead of a ROM");
     ap.flag("slow-ram", "", "Fit 512 KB of slow RAM at C00000");
     ap.option("sync", "", "display: one Amiga frame per 60 Hz refresh, 20% faster than PAL; pal: original speed, blended", "display");
@@ -197,6 +67,8 @@ fn main(argc: i32, args: list<str8>) -> i32 {
     ap.option("softness", "", "crt: sideways blur, 0-100", "35");
     ap.option("vignette", "", "crt: darker corners, 0-100", "25");
     ap.option("brightness", "", "Brightness of any filter, 50-200", "100");
+    ap.option("mouse-speed", "", "Mouse speed, 10-400", "100");
+    ap.flag("arrows", "", "Use the arrow keys as a joystick, with right Alt or right Ctrl to fire");
     ap.option("screenshot", "", "Write a PNG file instead of opening a window", "");
     ap.option("frames", "", "Frames to run before the screenshot", "100");
     ap.option("height", "", "Height of the screenshot in pixels, 288-4320", "1152");
@@ -218,27 +90,27 @@ fn main(argc: i32, args: list<str8>) -> i32 {
     }
     var options: Options {};
     options.problem = "";
-    let filter: str8 = r.get("filter");
-    options.look.filter = eq(filter, "raw") != 0 ? 0 : eq(filter, "sharp") != 0 ? 1
-        : eq(filter, "smooth") != 0 ? 2 : eq(filter, "crt") != 0 ? 3 : -1;
+    options.look.filter = Look::filter_number(r.get("filter"));
     if options.look.filter < 0 {
         options.problem = "--filter must be crt, smooth, sharp or raw";
     }
-    options.look.scanlines = options.percent("scanlines", r.get("scanlines"), 0, 100);
-    options.look.curvature = options.percent("curvature", r.get("curvature"), 0, 100);
-    options.look.mask = options.percent("mask", r.get("mask"), 0, 100);
-    options.look.glow = options.percent("glow", r.get("glow"), 0, 100);
-    options.look.softness = options.percent("softness", r.get("softness"), 0, 100);
-    options.look.vignette = options.percent("vignette", r.get("vignette"), 0, 100);
-    options.look.brightness = options.percent("brightness", r.get("brightness"), 50, 200);
+    options.set("scanlines", r.get("scanlines"), "0 to 100");
+    options.set("curvature", r.get("curvature"), "0 to 100");
+    options.set("mask", r.get("mask"), "0 to 100");
+    options.set("glow", r.get("glow"), "0 to 100");
+    options.set("softness", r.get("softness"), "0 to 100");
+    options.set("vignette", r.get("vignette"), "0 to 100");
+    options.set("brightness", r.get("brightness"), "50 to 200");
+    options.set("mouse-speed", r.get("mouse-speed"), "10 to 400");
+    options.look.arrows = r.flag("arrows");
     let sync: str8 = r.get("sync");
-    let lock: bool = eq(sync, "display") != 0;
-    if !lock && eq(sync, "pal") == 0 && len(options.problem) == 0 {
+    let lock: bool = same_text(sync, "display");
+    if !lock && !same_text(sync, "pal") && len(options.problem) == 0 {
         options.problem = "--sync must be display or pal";
     }
-    let frames: i64 = number(r.get("frames"), 1, 1000000);
-    let height: i64 = number(r.get("height"), 288, 4320);
-    if frames < 0 || height < 0 {
+    let frames: i64 = whole_number(r.get("frames"), 1, 1000000);
+    let height: i64 = whole_number(r.get("height"), 288, 4320);
+    if frames < 1 || height < 288 {
         options.problem = "--frames or --height is out of range";
     }
     if len(options.problem) > 0 {
@@ -260,13 +132,25 @@ fn main(argc: i32, args: list<str8>) -> i32 {
             return 1;
         }
     }
-    let disk: str8 = r.get("df0");
-    if len(disk) > 0 {
-        let problem: str8 = bus.custom.disk.insert(disk);
-        if len(problem) > 0 {
-            eprintln!("error: {}: {}", disk, problem);
-            return 1;
+    let drives: i64 = whole_number(r.get("drives"), 1, 4);
+    if drives < 1 {
+        eprintln!("error: --drives must be a whole number from 1 to 4");
+        return 2;
+    }
+    var n: i64 = 0;
+    while n < 4 {
+        let disk: str8 = r.get(format!("df{}", n));
+        if n > 0 && (n < drives || len(disk) > 0) {
+            bus.custom.disk.connect(n, true);
         }
+        if len(disk) > 0 {
+            let problem: str8 = bus.custom.disk.drives[n].insert(disk);
+            if len(problem) > 0 {
+                eprintln!("error: {}: {}", disk, problem);
+                return 1;
+            }
+        }
+        n += 1;
     }
     var m: Machine {};
     m.cpu = Cpu::new(bus);
@@ -279,5 +163,19 @@ fn main(argc: i32, args: list<str8>) -> i32 {
     if len(path) > 0 {
         return m.screenshot(options.look, path, frames, height);
     }
-    return m.play(options.look, r.flag("fullscreen"), lock, r.flag("stats"));
+    m.server.fd = -1;
+    m.caller.fd = -1;
+    let place: str8 = len(r.get("socket")) > 0 ? r.get("socket") : default_socket();
+    if !same_text(place, "none") {
+        let problem: str8 = m.server.serve(place);
+        if len(problem) > 0 {
+            eprintln!("warning: mla500cli cannot be used: {}: {}", place, problem);
+        }
+    }
+    let result: i32 = m.play(options.look, r.flag("fullscreen"), r.flag("headless"), lock, r.flag("stats"));
+    if m.server.is_open() {
+        m.server.hang_up();
+        remove_socket(place);
+    }
+    return result;
 }

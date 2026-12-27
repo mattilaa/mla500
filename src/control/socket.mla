@@ -1,0 +1,214 @@
+/// \file socket.mla
+/// \brief The local (Unix domain) socket between mla500 and mla500cli.
+///
+/// A client connects, sends one line with the words of a command separated by tabs, and
+/// reads the reply until the connection closes. The reply starts with "ok" or "error". Only
+/// programs of the same user can connect; nothing listens on the network.
+
+mod std::strbuf;
+mod std::env;
+mod amiga::sys;
+use std::strbuf::len;
+use std::strbuf::byte_at;
+use std::env::env_var;
+use amiga::sys::*;
+
+extern fn socket(domain: i32, kind: i32, protocol: i32) -> i32;
+extern fn bind(fd: i32, addr: ptr<u8>, size: u32) -> i32;
+extern fn listen(fd: i32, backlog: i32) -> i32;
+extern fn accept(fd: i32, addr: ptr<u8>, size: ptr<u32>) -> i32;
+extern fn connect(fd: i32, addr: ptr<u8>, size: u32) -> i32;
+extern fn setsockopt(fd: i32, level: i32, name: i32, value: ptr<i32>, size: u32) -> i32;
+extern fn poll(fds: ptr<i32>, count: u32, timeout: i32) -> i32;
+extern fn recv(fd: i32, buf: ptr<u8>, size: i64, flags: i32) -> i64;
+extern fn send(fd: i32, text: str8, size: i64, flags: i32) -> i64;
+extern fn close(fd: i32) -> i32;
+extern fn unlink(path: str8) -> i32;
+extern fn umask(mask: u16) -> u16;
+extern fn stat(path: str8, info: ptr<u16>) -> i32;
+
+/// @brief Where mla500 listens unless told otherwise: the user's own temporary directory.
+pub fn default_socket() -> str8 {
+    let dir: str8 = env_var("TMPDIR");
+    if len(dir) == 0 {
+        return "/tmp/mla500.sock";
+    }
+    return byte_at(dir, len(dir) - 1) == 47 ? format!("{}mla500.sock", dir) : format!("{}/mla500.sock", dir);
+}
+
+pub struct Socket {
+    var fd: i32;
+    var buffer: ptr<u8>;
+    var used: i64;
+};
+
+impl Socket {
+    fn address(path: str8) -> ptr<u8> {
+        // struct sockaddr_un: length, family, path
+        let addr: ptr<u8> = alloc_bytes(106);
+        unsafe {
+            addr[0] = 106u8;
+            addr[1] = 1u8;
+            var k: i64 = 0;
+            while k < len(path) && k < 103 {
+                addr[k + 2] = u8(byte_at(path, k));
+                k += 1;
+            }
+        }
+        return addr;
+    }
+
+    fn create() -> i32 {
+        unsafe {
+            let fd: i32 = socket(1, 1, 0);
+            // SO_NOSIGPIPE: a peer that goes away must not end the program.
+            var on: i32 = 1;
+            setsockopt(fd, 0xFFFF, 0x1022, &mut on, 4u32);
+            return fd;
+        }
+    }
+
+    /// @brief Connect to a running mla500. Returns false if there is none.
+    pub fn dial(self: &mut Self, path: str8) -> bool {
+        self.fd = Socket::create();
+        self.used = 0;
+        let addr: ptr<u8> = Socket::address(path);
+        unsafe {
+            let result: i32 = connect(self.fd, addr, 106u32);
+            free_bytes(addr);
+            if result != 0 {
+                close(self.fd);
+                self.fd = -1;
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /// @brief Listen at `path`. Returns an error message or "".
+    pub fn serve(self: &mut Self, path: str8) -> str8 {
+        self.fd = -1;
+        if len(path) == 0 || len(path) > 103 {
+            return "the socket path must have 1 to 103 characters";
+        }
+        var probe: Socket {};
+        if probe.dial(path) {
+            probe.hang_up();
+            return "another mla500 is listening there (use --socket for a second one)";
+        }
+        let info: ptr<u8> = alloc_bytes(256);
+        unsafe {
+            let words: ptr<u16> = ptr_from_address<u16>(ptr_address(info));
+            if stat(path, words) == 0 {
+                // Left behind by an earlier run. Never remove anything but a socket.
+                if (words[2] & 0xF000u16) != 0xC000u16 {
+                    free_bytes(info);
+                    return "a file that is not a socket is in the way";
+                }
+                unlink(path);
+            }
+            free_bytes(info);
+            self.fd = Socket::create();
+            let addr: ptr<u8> = Socket::address(path);
+            // Accessible for this user only.
+            let before: u16 = umask(0x7Fu16);
+            let bound: i32 = bind(self.fd, addr, 106u32);
+            umask(before);
+            free_bytes(addr);
+            if bound != 0 || listen(self.fd, 8) != 0 {
+                close(self.fd);
+                self.fd = -1;
+                return "cannot create the socket";
+            }
+        }
+        return "";
+    }
+
+    pub fn is_open(self: &Self) -> bool {
+        return self.fd >= 0;
+    }
+
+    pub fn hang_up(self: &mut Self) -> void {
+        if self.fd >= 0 {
+            unsafe {
+                close(self.fd);
+            }
+        }
+        self.fd = -1;
+        self.used = 0;
+    }
+
+    /// @brief Whether data or a connection arrives within `timeout` ms.
+    fn ready(self: &Self, timeout: i32) -> bool {
+        // struct pollfd: descriptor, then events (POLLIN) and results as two shorts
+        var fds: fixedarray<i32, 2> = [self.fd, 1];
+        unsafe {
+            return poll(&mut fds[0], 1u32, timeout) > 0;
+        }
+    }
+
+    /// @brief Descriptor of the next connection if one is waiting, or -1.
+    pub fn answer(self: &Self) -> i32 {
+        if self.fd < 0 || !self.ready(0) {
+            return -1;
+        }
+        unsafe {
+            var size: u32 = 0u32;
+            let fd: i32 = accept(self.fd, ptr_from_address<u8>(0u64), &mut size);
+            var on: i32 = 1;
+            setsockopt(fd, 0xFFFF, 0x1022, &mut on, 4u32);
+            return fd;
+        }
+    }
+
+    /// @brief Read what has arrived within `timeout` ms. Returns false at the end.
+    pub fn fill(self: &mut Self, timeout: i32) -> bool {
+        unsafe {
+            if ptr_address(self.buffer) == 0u64 {
+                self.buffer = alloc_bytes(16384);
+            }
+        }
+        if !self.ready(timeout) {
+            return true;
+        }
+        if self.used >= 16384 {
+            return false;
+        }
+        unsafe {
+            let count: i64 = recv(self.fd, ptr_from_address<u8>(ptr_address(self.buffer) + u64(self.used)),
+                                  16384 - self.used, 0);
+            if count <= 0 {
+                return false;
+            }
+            self.used += count;
+        }
+        return true;
+    }
+
+    /// @brief Whether a whole line has been read.
+    pub fn has_line(self: &Self) -> bool {
+        unsafe {
+            return self.used > 0 && self.buffer[self.used - 1] == 10u8;
+        }
+    }
+
+    /// @brief All text read so far, without the line end.
+    pub fn text(self: &Self) -> str8 {
+        if self.used == 0 {
+            return "";
+        }
+        return text_from(self.buffer, self.has_line() ? self.used - 1 : self.used);
+    }
+
+    pub fn say(self: &Self, text: str8) -> void {
+        unsafe {
+            send(self.fd, text, len(text), 0);
+        }
+    }
+}
+
+pub fn remove_socket(path: str8) -> void {
+    unsafe {
+        unlink(path);
+    }
+}

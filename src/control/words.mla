@@ -1,0 +1,120 @@
+/// \file words.mla
+/// \brief Words of a command, separated by tabs, and the keys that produce characters.
+
+mod std::strbuf;
+use std::strbuf::len;
+use std::strbuf::byte_at;
+use std::strbuf::sub;
+use std::strbuf::eq;
+
+/// @brief A whole number from `low` to `high`, or `low - 1` if `text` is not one.
+pub fn whole_number(text: str8, low: i64, high: i64) -> i64 {
+    let negative: bool = len(text) > 1 && byte_at(text, 0) == 45;
+    let digits: i64 = len(text);
+    var k: i64 = negative ? 1 : 0;
+    if digits == 0 || digits > 9 {
+        return low - 1;
+    }
+    var value: i64 = 0;
+    while k < digits {
+        let digit: i64 = i64(byte_at(text, k)) - 48;
+        if digit < 0 || digit > 9 {
+            return low - 1;
+        }
+        value = value * 10 + digit;
+        k += 1;
+    }
+    value = negative ? -value : value;
+    return value < low || value > high ? low - 1 : value;
+}
+
+pub fn same_text(a: str8, b: str8) -> bool {
+    return eq(a, b) != 0;
+}
+
+/// @brief Part `index` of `text`, cut at `mark` characters, or "" if there are fewer.
+pub fn part(text: str8, index: i64, mark: i32) -> str8 {
+    var start: i64 = 0;
+    var n: i64 = 0;
+    var k: i64 = 0;
+    let size: i64 = len(text);
+    while k <= size {
+        if k == size || byte_at(text, k) == mark {
+            if n == index {
+                return sub(text, start, k - start);
+            }
+            n += 1;
+            start = k + 1;
+        }
+        k += 1;
+    }
+    return "";
+}
+
+/// @brief Word `index` of a request.
+pub fn word(request: str8, index: i64) -> str8 {
+    return part(request, index, 9);
+}
+
+fn find_in(row: str8, character: i32) -> i32 {
+    var k: i64 = 0;
+    while k < len(row) {
+        if byte_at(row, k) == character {
+            return i32(k);
+        }
+        k += 1;
+    }
+    return -1;
+}
+
+/// @brief Amiga key code for a character on the US keymap, plus 100 hex if it needs shift,
+/// or -1.
+pub fn character_key(character: i32) -> i32 {
+    if character == 32 {
+        return 0x40;
+    }
+    if character == 10 {
+        return 0x44;
+    }
+    if character == 9 {
+        return 0x42;
+    }
+    let plain: fixedarray<str8, 4> = ["`1234567890-=\\", "qwertyuiop[]", "asdfghjkl;'", "zxcvbnm,./"];
+    let shifted: fixedarray<str8, 4> = ["~!@#$%^&*()_+|", "QWERTYUIOP{}", "ASDFGHJKL:\"", "ZXCVBNM<>?"];
+    let first: fixedarray<i32, 4> = [0x00, 0x10, 0x20, 0x31];
+    var row: i64 = 0;
+    while row < 4 {
+        var at: i32 = find_in(plain[row], character);
+        if at >= 0 {
+            return first[row] + at;
+        }
+        at = find_in(shifted[row], character);
+        if at >= 0 {
+            return first[row] + at + 0x100;
+        }
+        row += 1;
+    }
+    return -1;
+}
+
+/// @brief Amiga key code for a key name, such as a, f1, return or ctrl, or -1.
+pub fn named_key(name: str8) -> i32 {
+    if len(name) == 1 {
+        let code: i32 = character_key(byte_at(name, 0));
+        return code < 0 ? -1 : code & 255;
+    }
+    let names: list<str8> = ["space", "backspace", "tab", "enter", "return", "esc", "del", "up", "down", "right",
+        "left", "f1", "f2", "f3", "f4", "f5", "f6", "f7", "f8", "f9", "f10", "help", "lshift", "rshift", "caps",
+        "ctrl", "lalt", "ralt", "lamiga", "ramiga", "shift", "alt"];
+    let codes: list<i32> = [0x40, 0x41, 0x42, 0x43, 0x44, 0x45, 0x46, 0x4C, 0x4D, 0x4E,
+        0x4F, 0x50, 0x51, 0x52, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, 0x5F, 0x60, 0x61, 0x62,
+        0x63, 0x64, 0x65, 0x66, 0x67, 0x60, 0x64];
+    var k: i64 = 0;
+    while k < 32 {
+        if same_text(names[k], name) {
+            return codes[k];
+        }
+        k += 1;
+    }
+    return -1;
+}

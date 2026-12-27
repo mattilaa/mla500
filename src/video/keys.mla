@@ -1,0 +1,40 @@
+/// \file keys.mla
+/// \brief SDL scancodes, which name key positions, to Amiga raw key codes.
+
+pub struct Keys {
+    var unused: i32;
+};
+
+impl Keys {
+    /// @brief The Amiga code (0-67 hex) of the key in the same place, or -1.
+    pub fn amiga(scancode: u32) -> i32 {
+        if scancode >= 224u32 && scancode <= 231u32 {
+            // Control, shift, alt and Amiga on the left, then on the right. The left Command
+            // key is for the emulator, and the Amiga has only one Control key.
+            let modifiers: fixedarray<i32, 8> = [0x63, 0x60, 0x64, -1, 0x63, 0x61, 0x65, 0x67];
+            return modifiers[i64(scancode) - 224];
+        }
+        if scancode == 117u32 {
+            return 0x5F;
+        }
+        if scancode < 4u32 || scancode > 100u32 {
+            return -1;
+        }
+        let codes: fixedarray<i32, 97> = [
+            0x20, 0x35, 0x33, 0x22, 0x12, 0x23, 0x24, 0x25, 0x17, 0x26, 0x27, 0x28, 0x37, // A-M
+            0x36, 0x18, 0x19, 0x10, 0x13, 0x21, 0x14, 0x16, 0x34, 0x11, 0x32, 0x15, 0x31, // N-Z
+            0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, // 1-0
+            0x44, 0x45, 0x41, 0x42, 0x40, // return, escape, backspace, tab, space
+            0x0B, 0x0C, 0x1A, 0x1B, 0x0D, 0x2B, 0x29, 0x2A, 0x00, 0x38, 0x39, 0x3A, // - = [ ] \\ # ; ' ` , . /
+            -1, // caps lock is handled apart
+            0x50, 0x51, 0x52, 0x53, 0x54, 0x55, 0x56, 0x57, 0x58, 0x59, // F1-F10
+            0x66, 0x5F, // F11 left Amiga, F12 help
+            -1, -1, -1, // print screen, scroll lock, pause
+            0x5F, -1, -1, 0x46, -1, -1, // insert (help), home, page up, delete, end, page down
+            0x4E, 0x4F, 0x4D, 0x4C, // right, left, down, up
+            0x5A, 0x5C, 0x5D, 0x4A, 0x5E, 0x43, // keypad: num lock ( / * - + enter
+            0x1D, 0x1E, 0x1F, 0x2D, 0x2E, 0x2F, 0x3D, 0x3E, 0x3F, 0x0F, 0x3C, // keypad 1-9 0 .
+            0x30]; // the key left of Z on European keyboards
+        return codes[i64(scancode) - 4];
+    }
+}
