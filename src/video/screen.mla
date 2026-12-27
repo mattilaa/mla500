@@ -297,10 +297,13 @@ impl Screen {
         }
     }
 
-    /// @brief Sleep for one refresh of a `rate` Hz display.
-    pub fn wait(self: &Self, rate: f64) -> void {
-        unsafe {
-            SDL_DelayNS(u64(1000000000.0 / rate));
+    /// @brief Sleep until the monotonic clock reaches `time`.
+    pub fn wait_until(self: &Self, time: i64) -> void {
+        let left: i64 = time - monotonic_ns();
+        if left > 0 {
+            unsafe {
+                SDL_DelayNS(u64(left));
+            }
         }
     }
 
@@ -410,16 +413,14 @@ impl Screen {
         }
     }
 
-    // Pass on whole counts, at most 100 at a time: the counters wrap at 256, so software
-    // would take a bigger step for one in the other direction.
+    // Pass on whole counts.
     fn move_mouse(self: &mut Self, input: &mut Input) -> void {
-        var dx: i64 = i64(self.mouse_dx);
-        var dy: i64 = i64(self.mouse_dy);
-        dx = dx > 100 ? 100 : dx < -100 ? -100 : dx;
-        dy = dy > 100 ? 100 : dy < -100 ? -100 : dy;
+        let dx: i64 = i64(self.mouse_dx);
+        let dy: i64 = i64(self.mouse_dy);
         self.mouse_dx -= f32(dx);
         self.mouse_dy -= f32(dy);
-        input.move_mouse(dx, dy);
+        input.coming_x += dx;
+        input.coming_y += dy;
     }
 
     fn read_gamepad(self: &Self) -> u32 {

@@ -10,6 +10,10 @@ pub struct Input {
     // Mouse counters: they wrap at 256, and software looks at the differences.
     var mouse_x: u32;
     var mouse_y: u32;
+    // Movement that the mouse has still to report, and lines until its next pulse.
+    var coming_x: i64;
+    var coming_y: i64;
+    var pulse: i32;
     var mouse_left: bool;
     var mouse_right: bool;
     var mouse_middle: bool;
@@ -83,6 +87,22 @@ impl Input {
     pub fn move_mouse(self: &mut Self, dx: i64, dy: i64) -> void {
         self.mouse_x = (self.mouse_x + u32(dx)) & 255u32;
         self.mouse_y = (self.mouse_y + u32(dy)) & 255u32;
+    }
+
+    /// @brief Call once per raster line. The mouse sends one pulse every three lines, 104 in a
+    /// frame: the counters wrap at 256 and software reads them once a frame, so it would take
+    /// more than 127 for a step in the other direction.
+    pub fn roll_mouse(self: &mut Self) -> void {
+        self.pulse += 1;
+        if self.pulse < 3 {
+            return;
+        }
+        self.pulse = 0;
+        let dx: i64 = self.coming_x > 0 ? 1 : self.coming_x < 0 ? -1 : 0;
+        let dy: i64 = self.coming_y > 0 ? 1 : self.coming_y < 0 ? -1 : 0;
+        self.coming_x -= dx;
+        self.coming_y -= dy;
+        self.move_mouse(dx, dy);
     }
 
     /// @brief JOYTEST: preset the counters, except for their lowest two bits.

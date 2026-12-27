@@ -4,7 +4,7 @@ Amiga 500 emulator made in Mla(ng)
 For macOS on Apple Silicon. Implemented so far:
 
 - complete 68000 interpreter with cycle and bus timing
-- A500 memory map with chip RAM, optional slow RAM and Kickstart ROM
+- A500 memory map with 512 KB of chip RAM, a 512 KB memory expansion and Kickstart ROM
 - both CIAs: timers, event counters and interrupts
 - interrupt controller, PAL raster beam, and CPU waits for DMA
 - copper and bitplane display: low and high resolution, interlace, HAM, half-brite and
@@ -14,9 +14,11 @@ For macOS on Apple Silicon. Implemented so far:
 - mouse, keyboard, and a joystick from a game controller or the arrow keys
 - floppy drives DF0 to DF3, reading 880 KB ADF images (write protected)
 - `mla500cli`, which changes disks, plugs in joysticks and so on while the machine runs
+- Paula's four sound channels, with DMA, modulation and the LED filter, played through the Core
+  Audio HAL about 10 to 15 ms after they are made
 - a window locked to the display's refresh, with a tube TV filter
 
-There is no sound yet. Kickstart 1.3 boots AmigaDOS disks.
+Kickstart 1.3 boots AmigaDOS disks.
 
 ## Build
 
@@ -41,9 +43,16 @@ build/mla500 --help                 # all options
 ```
 
 Kickstart is copyrighted and not included: supply your own 256 KB or 512 KB image. Git
-ignores `roms/` and `adfs/`. `--df1` to `--df3` connect external
-drives with a disk, and `--drives 2` connects an empty one. To change the disk in DF0, drop an ADF
-file on the window or use `mla500cli`.
+ignores `roms/` and `adfs/`. Many games need the memory expansion; `--no-slow-ram` leaves it out.
+
+Games on several disks ask for the next one. Wait until loading stops, then change it:
+
+```sh
+build/mla500cli insert df0 adfs/disk2.adf
+```
+
+`--df1` to `--df3` connect external drives with a disk, and `--drives 2` connects an empty one. An
+ADF file dropped on the window goes into DF0.
 
 ### Keys, mouse and joystick
 
@@ -82,6 +91,25 @@ Without a command it reads commands from standard input, typed or from a script.
 is a socket file that only your user can open, so nothing is reachable from the network.
 `--headless` runs `mla500` without a window. To run two at once, give each its own `--socket PATH`,
 for both programs.
+
+### Sound
+
+- `--volume 0-100`, and `--stereo 0-100`: 100 separates left and right completely, as an A500
+  does, 0 is mono, and 70 is the default. `--no-sound` turns sound off.
+- `--audio-buffer FRAMES` sets the hardware buffer: 64 frames (1.3 ms) unless changed. Smaller
+  means less delay, larger is safer on a busy computer.
+- `mla500cli set volume 50`, `set stereo 100` and `channel 2 0` (silences one of the channels
+  0 to 3) work while the machine runs.
+- You can hear the floppy drives: every head step, the motor, and disks going in and out.
+  `--drive-sound off`, or `mla500cli drive-sound off` while it runs, makes them silent; a number
+  from 0 to 100 sets their level. `on` is 50.
+- With `--sync display`, music plays 20% faster on a 60 Hz display, like PAL games on an NTSC
+  Amiga, but at its true pitch.
+- `--stats` shows how much sound is waiting and whether there were gaps.
+
+A four-channel processor written in mlang mixes Paula's channels inside the HAL callback of
+`std::audio`. The machine runs in slices of a millisecond, so its sound is made just before it is
+needed.
 
 ### Motion
 
@@ -125,6 +153,7 @@ builds and tests every pull request and `main`.
   sprites; floppy drive; input devices
 - `src/m68k/`: 68000 state and exceptions, addressing modes, arithmetic, decoding
 - `src/video/`: window, Metal filter shader and frame pacing
+- `src/audio/`: the four-channel processor and the sound output
 - `src/control/`: commands, and the socket between the two programs
 - `src/main.mla`, `src/emulator.mla`: `mla500` options and main loop; `src/cli.mla`: `mla500cli`
 - `src/demo.mla`: the built-in demo

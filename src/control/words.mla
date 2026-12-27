@@ -32,6 +32,11 @@ pub fn same_text(a: str8, b: str8) -> bool {
     return eq(a, b) != 0;
 }
 
+/// @brief A level from 0 to 100, where off is 0 and on is `normal`. -1 if it is neither.
+pub fn level(text: str8, normal: i64) -> i64 {
+    return same_text(text, "off") ? 0 : same_text(text, "on") ? normal : whole_number(text, 0, 100);
+}
+
 /// @brief Part `index` of `text`, cut at `mark` characters, or "" if there are fewer.
 pub fn part(text: str8, index: i64, mark: i32) -> str8 {
     var start: i64 = 0;

@@ -20,6 +20,11 @@ pub struct Pacer {
     var last_ns: i64;
     var total_ns: i64;
     var samples: i64;
+    // Rate the display claims, and a test whether it is that fast again: refreshes left in
+    // the test and when it began.
+    var reported: f64;
+    var testing: i64;
+    var test_ns: i64;
 };
 
 impl Pacer {
@@ -30,6 +35,7 @@ impl Pacer {
 
     pub fn new(refresh: f64, lock: bool) -> Pacer {
         var p: Pacer {};
+        p.reported = refresh;
         p.set_refresh(refresh, lock);
         return p;
     }
@@ -67,6 +73,20 @@ impl Pacer {
         return count;
     }
 
+    /// @brief `count` refreshes went by without a new picture. The machine catches up,
+    /// unless it is locked: then it runs slower, and motion stays even.
+    pub fn missed(self: &mut Self, count: i64) -> void {
+        if !self.locked {
+            self.phase += Pacer::pal_rate() / self.refresh * f64(count);
+        }
+    }
+
+    /// @brief How much of the frame after those of `next` to run before the next refresh.
+    /// Spreading the work keeps the delay of sound and input small.
+    pub fn part(self: &Self) -> f64 {
+        return self.locked ? f64(self.repeats - 1 - self.left) / f64(self.repeats) : self.phase;
+    }
+
     /// @brief Share of the newest frame in this refresh; the rest is the one before it.
     pub fn weight(self: &Self) -> f64 {
         let span: f64 = Pacer::pal_rate() / self.refresh;
@@ -74,6 +94,23 @@ impl Pacer {
             return 1.0;
         }
         return self.phase / span;
+    }
+
+    /// @brief True if the next picture should be drawn at once. Work that is spread over a
+    /// slow refresh would miss faster ones, and so hide them.
+    pub fn hurry(self: &Self) -> bool {
+        return self.testing > 0;
+    }
+
+    // Four refreshes without waiting. The first only fills the display's queue.
+    fn test_speed(self: &mut Self, now_ns: i64, lock: bool) -> void {
+        self.testing -= 1;
+        if self.testing == 3 {
+            self.test_ns = now_ns;
+        }
+        if self.testing == 0 && f64(now_ns - self.test_ns) / 3.0 < 0.75 * 1000000000.0 / self.refresh {
+            self.set_refresh(self.reported, lock);
+        }
     }
 
     /// @brief Follow the real refresh rate, given the time after each one. The reported rate
@@ -85,6 +122,11 @@ impl Pacer {
         if paused {
             self.total_ns = 0;
             self.samples = 0;
+            self.testing = 0;
+            return;
+        }
+        if self.testing > 0 {
+            self.test_speed(now_ns, lock);
             return;
         }
         self.total_ns += elapsed;
@@ -98,6 +140,9 @@ impl Pacer {
         let ratio: f64 = rate / self.refresh;
         if ratio < 0.92 || ratio > 1.08 {
             self.set_refresh(rate, lock);
+        }
+        if self.refresh < self.reported * 0.9 {
+            self.testing = 4;
         }
     }
 }

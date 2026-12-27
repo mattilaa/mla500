@@ -32,6 +32,18 @@ fn test_mouse() -> void {
 }
 
 #[test]
+fn test_a_fast_mouse_does_not_wrap() -> void {
+    var b: Bus = Bus::amiga(false);
+    b.custom.input.coming_x = 250;
+    b.custom.input.coming_y = -20;
+    // One frame: 312 or 313 lines
+    b.idle(454u32 * 313u32);
+    same(0xEC68u32, b.peek16(0xDFF00Au32));
+    b.idle(454u32 * 626u32);
+    same(0xECFAu32, b.peek16(0xDFF00Au32));
+}
+
+#[test]
 fn test_joystick_directions() -> void {
     var b: Bus = Bus::amiga(false);
     var stick: u32 = 0u32;

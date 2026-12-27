@@ -1,11 +1,15 @@
 /// \file sys.mla
-/// \brief libc bindings: zeroed buffers, whole-file reads, a clock and hex text.
+/// \brief libc bindings: zeroed buffers, whole-file reads, a clock, hex text
+/// and mathematics.
 
 mod std::strbuf;
 
 extern fn calloc(count: i64, size: i64) -> ptr<u8>;
 extern fn strndup(text: ptr<u8>, size: i64) -> str8;
 extern fn fflush(stream: ptr<u8>) -> i32;
+extern fn exp(x: f64) -> f64;
+extern fn sin(x: f64) -> f64;
+extern fn tan(x: f64) -> f64;
 extern fn free(buf: ptr<u8>) -> void;
 extern fn fopen(path: str8, mode: str8) -> ptr<void>;
 extern fn fread(buf: ptr<u8>, size: i64, count: i64, stream: ptr<void>) -> i64;
@@ -77,4 +81,29 @@ pub fn hex(value: u32, digits: i32) -> str8 {
         k -= 1;
     }
     return text;
+}
+
+/// The C library's functions as methods, which have no exception frame.
+pub struct Maths {
+    var unused: i32;
+};
+
+impl Maths {
+    pub fn exp(x: f64) -> f64 {
+        unsafe {
+            return exp(x);
+        }
+    }
+
+    pub fn sin(x: f64) -> f64 {
+        unsafe {
+            return sin(x);
+        }
+    }
+
+    pub fn tan(x: f64) -> f64 {
+        unsafe {
+            return tan(x);
+        }
+    }
 }

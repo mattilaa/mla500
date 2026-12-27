@@ -8,6 +8,7 @@ mod m68k::cpu;
 mod m68k::ea;
 mod m68k::decode;
 mod control::socket;
+mod audio::sound;
 use amiga::sys::*;
 use amiga::bus::*;
 use amiga::custom::*;
@@ -15,10 +16,12 @@ use m68k::cpu::*;
 use m68k::ea::*;
 use m68k::decode::*;
 use control::socket::*;
+use audio::sound::*;
 
 pub struct Machine {
     var cpu: Cpu;
     var paused: bool;
+    var sound: Sound;
     var server: Socket;
     var caller: Socket;
     var caller_since: i64;
@@ -29,6 +32,14 @@ impl Machine {
     pub fn run_frame(self: &mut Self) -> void {
         let frame: i64 = self.cpu.bus.custom.frames;
         while self.cpu.bus.custom.frames == frame && !self.cpu.halted {
+            self.cpu.step();
+        }
+    }
+
+    /// @brief Run to raster line `line` of frame `frame`.
+    pub fn run_to(self: &mut Self, frame: i64, line: u32) -> void {
+        while !self.cpu.halted && (self.cpu.bus.custom.frames < frame
+            || (self.cpu.bus.custom.frames == frame && self.cpu.bus.custom.line < line)) {
             self.cpu.step();
         }
     }
