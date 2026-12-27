@@ -1,0 +1,332 @@
+/// \file screen.mla
+/// \brief The emulator window: shows Amiga pictures through a display filter.
+
+mod std::strbuf;
+mod amiga::sys;
+mod amiga::custom;
+mod video::shader;
+use std::strbuf::len;
+use amiga::sys::*;
+use amiga::custom::*;
+use video::shader::*;
+
+// The SDL3 functions used here. Structures are passed as raw memory, laid out as in the
+// SDL 3.4 headers.
+extern fn SDL_Init(flags: u32) -> bool;
+extern fn SDL_Quit() -> void;
+extern fn SDL_GetError() -> str8;
+extern fn SDL_strdup(text: str8) -> ptr<u8>;
+extern fn SDL_DelayNS(ns: u64) -> void;
+extern fn SDL_PollEvent(event: ptr<u8>) -> bool;
+extern fn SDL_HideCursor() -> bool;
+extern fn SDL_ShowCursor() -> bool;
+
+extern fn SDL_CreateWindow(title: str8, w: i32, h: i32, flags: u64) -> ptr<u8>;
+extern fn SDL_GetWindowFlags(window: ptr<u8>) -> u64;
+extern fn SDL_SetWindowFullscreen(window: ptr<u8>, fullscreen: bool) -> bool;
+extern fn SDL_GetDisplayForWindow(window: ptr<u8>) -> u32;
+extern fn SDL_GetCurrentDisplayMode(display: u32) -> ptr<f32>;
+
+extern fn SDL_CreateGPURenderer(device: ptr<u8>, window: ptr<u8>) -> ptr<u8>;
+extern fn SDL_GetGPURendererDevice(renderer: ptr<u8>) -> ptr<u8>;
+extern fn SDL_CreateGPUShader(device: ptr<u8>, info: ptr<u8>) -> ptr<u8>;
+extern fn SDL_CreateGPURenderState(renderer: ptr<u8>, info: ptr<u8>) -> ptr<u8>;
+extern fn SDL_SetGPURenderStateFragmentUniforms(state: ptr<u8>, slot: u32, data: ptr<f32>, size: u32) -> bool;
+extern fn SDL_SetGPURenderState(renderer: ptr<u8>, state: ptr<u8>) -> bool;
+
+extern fn SDL_SetRenderVSync(renderer: ptr<u8>, vsync: i32) -> bool;
+extern fn SDL_GetCurrentRenderOutputSize(renderer: ptr<u8>, w: ptr<i32>, h: ptr<i32>) -> bool;
+extern fn SDL_CreateTexture(renderer: ptr<u8>, format: u32, access: i32, w: i32, h: i32) -> ptr<u8>;
+extern fn SDL_SetTextureBlendMode(texture: ptr<u8>, mode: u32) -> bool;
+extern fn SDL_UpdateTexture(texture: ptr<u8>, rect: ptr<i32>, pixels: ptr<u32>, pitch: i32) -> bool;
+extern fn SDL_SetRenderTarget(renderer: ptr<u8>, texture: ptr<u8>) -> bool;
+extern fn SDL_SetRenderDrawColor(renderer: ptr<u8>, r: u8, g: u8, b: u8, a: u8) -> bool;
+extern fn SDL_RenderClear(renderer: ptr<u8>) -> bool;
+extern fn SDL_RenderTexture(renderer: ptr<u8>, texture: ptr<u8>, src: ptr<u8>, dst: ptr<f32>) -> bool;
+extern fn SDL_RenderPresent(renderer: ptr<u8>) -> bool;
+extern fn SDL_RenderReadPixels(renderer: ptr<u8>, rect: ptr<u8>) -> ptr<u8>;
+extern fn SDL_SavePNG(surface: ptr<u8>, path: str8) -> bool;
+extern fn SDL_ReadSurfacePixel(surface: ptr<u8>, x: i32, y: i32, r: ptr<u8>, g: ptr<u8>, b: ptr<u8>, a: ptr<u8>) -> bool;
+extern fn SDL_DestroySurface(surface: ptr<u8>) -> void;
+
+/// Filter settings. Amounts are 0 to 1, and only `brightness` affects every filter.
+pub struct Look {
+    // 0 raw, 1 sharp, 2 smooth, 3 crt
+    var filter: i32;
+    var scanlines: f32;
+    var curvature: f32;
+    var mask: f32;
+    var glow: f32;
+    var softness: f32;
+    var vignette: f32;
+    var brightness: f32;
+};
+
+pub struct Screen {
+    var look: Look;
+    var window: ptr<u8>;
+    var renderer: ptr<u8>;
+    var state: ptr<u8>;
+    var texture: ptr<u8>;
+    // Drawn into instead of a window, for screenshots and tests.
+    var target: ptr<u8>;
+    var event: ptr<u8>;
+    var uniforms: ptr<f32>;
+    // Half of the texture with the newest picture.
+    var newest: i32;
+    var laced: bool;
+    var long_field: bool;
+    var open: bool;
+    var fullscreen: bool;
+};
+
+impl Screen {
+    fn missing(pointer: ptr<u8>) -> bool {
+        unsafe {
+            return ptr_address(pointer) == 0u64;
+        }
+    }
+
+    fn null() -> ptr<u8> {
+        unsafe {
+            return ptr_from_address<u8>(0u64);
+        }
+    }
+
+    // Create the renderer, the shader and the texture. Returns an error message or "".
+    fn start(self: &mut Self) -> str8 {
+        unsafe {
+            self.renderer = SDL_CreateGPURenderer(Screen::null(), self.window);
+            if Screen::missing(self.renderer) {
+                return SDL_GetError();
+            }
+            let source: str8 = shader_source();
+            // SDL_GPUShaderCreateInfo
+            let info: ptr<u8> = alloc_bytes(56);
+            let info64: ptr<u64> = ptr_from_address<u64>(ptr_address(info));
+            let info32: ptr<u32> = ptr_from_address<u32>(ptr_address(info));
+            info64[0] = u64(len(source));
+            info64[1] = ptr_address(SDL_strdup(source));
+            info64[2] = ptr_address(SDL_strdup("main0"));
+            info32[6] = 16u32; // SDL_GPU_SHADERFORMAT_MSL
+            info32[7] = 1u32;  // SDL_GPU_SHADERSTAGE_FRAGMENT
+            info32[8] = 1u32;  // samplers
+            info32[11] = 1u32; // uniform buffers
+            let shader: ptr<u8> = SDL_CreateGPUShader(SDL_GetGPURendererDevice(self.renderer), info);
+            if Screen::missing(shader) {
+                return SDL_GetError();
+            }
+            // SDL_GPURenderStateCreateInfo: only the shader is set.
+            let create: ptr<u8> = alloc_bytes(64);
+            let create64: ptr<u64> = ptr_from_address<u64>(ptr_address(create));
+            create64[0] = ptr_address(shader);
+            self.state = SDL_CreateGPURenderState(self.renderer, create);
+            // SDL_PIXELFORMAT_ARGB8888, static access
+            self.texture = SDL_CreateTexture(self.renderer, 0x16362004u32, 0, 720, 576);
+            if Screen::missing(self.state) || Screen::missing(self.texture) {
+                return SDL_GetError();
+            }
+            SDL_SetTextureBlendMode(self.texture, 0u32);
+            self.event = alloc_bytes(128);
+            self.uniforms = ptr_from_address<f32>(ptr_address(alloc_bytes(64)));
+        }
+        self.open = true;
+        return "";
+    }
+
+    /// @brief Open a window. Returns an error message or "".
+    pub fn open_window(self: &mut Self, look: Look, fullscreen: bool) -> str8 {
+        self.look = look;
+        unsafe {
+            if !SDL_Init(0x20u32) {
+                return SDL_GetError();
+            }
+            // Resizable, high pixel density. The size gives the 4:3 shape of a TV picture.
+            self.window = SDL_CreateWindow("mla500", 1124, 864, 0x2020u64);
+            if Screen::missing(self.window) {
+                return SDL_GetError();
+            }
+        }
+        let problem: str8 = self.start();
+        if len(problem) > 0 {
+            return problem;
+        }
+        unsafe {
+            if !SDL_SetRenderVSync(self.renderer, 1) {
+                return SDL_GetError();
+            }
+        }
+        if fullscreen {
+            self.toggle_fullscreen();
+        }
+        return "";
+    }
+
+    /// @brief Draw into memory instead of a window. Returns an error message or "".
+    pub fn open_offscreen(self: &mut Self, look: Look, width: i32, height: i32) -> str8 {
+        self.look = look;
+        self.window = Screen::null();
+        unsafe {
+            if !SDL_Init(0x20u32) {
+                return SDL_GetError();
+            }
+        }
+        let problem: str8 = self.start();
+        if len(problem) > 0 {
+            return problem;
+        }
+        unsafe {
+            self.target = SDL_CreateTexture(self.renderer, 0x16362004u32, 2, width, height);
+            if Screen::missing(self.target) || !SDL_SetRenderTarget(self.renderer, self.target) {
+                return SDL_GetError();
+            }
+        }
+        return "";
+    }
+
+    pub fn close(self: &mut Self) -> void {
+        self.open = false;
+        unsafe {
+            SDL_Quit();
+        }
+    }
+
+    fn toggle_fullscreen(self: &mut Self) -> void {
+        self.fullscreen = !self.fullscreen;
+        unsafe {
+            SDL_SetWindowFullscreen(self.window, self.fullscreen);
+            if self.fullscreen {
+                SDL_HideCursor();
+            } else {
+                SDL_ShowCursor();
+            }
+        }
+    }
+
+    /// @brief Refresh rate of the display the window is on, as reported by the system.
+    pub fn refresh_rate(self: &Self) -> f64 {
+        unsafe {
+            let mode: ptr<f32> = SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(self.window));
+            // SDL_DisplayMode.refresh_rate
+            return ptr_address(mode) == 0u64 ? 60.0 : f64(mode[5]);
+        }
+    }
+
+    /// @brief Whether presenting waits for the display: not when minimized or covered.
+    pub fn visible(self: &Self) -> bool {
+        unsafe {
+            return (SDL_GetWindowFlags(self.window) & 0x44u64) == 0u64;
+        }
+    }
+
+    /// @brief Sleep for one refresh of a `rate` Hz display.
+    pub fn wait(self: &Self, rate: f64) -> void {
+        unsafe {
+            SDL_DelayNS(u64(1000000000.0 / rate));
+        }
+    }
+
+    /// @brief Handle window events: closing, Cmd-F (full screen) and Cmd-T (next filter).
+    pub fn poll(self: &mut Self) -> void {
+        unsafe {
+            let words: ptr<u32> = ptr_from_address<u32>(ptr_address(self.event));
+            while SDL_PollEvent(self.event) {
+                let kind: u32 = words[0];
+                if kind == 0x100u32 || kind == 0x210u32 {
+                    self.open = false;
+                }
+                // Key down, not repeated, with a Command key.
+                if kind == 0x300u32 && self.event[37] == 0u8 && (words[8] & 0x0C00u32) != 0u32 {
+                    if words[7] == 0x66u32 {
+                        self.toggle_fullscreen();
+                    }
+                    if words[7] == 0x74u32 {
+                        self.look.filter = (self.look.filter + 1) % 4;
+                    }
+                }
+            }
+        }
+    }
+
+    /// @brief Take the picture the machine has just finished.
+    pub fn upload(self: &mut Self, chips: &Custom) -> void {
+        self.newest = 1 - self.newest;
+        self.laced = chips.shown_laced;
+        self.long_field = chips.shown_long;
+        var rect: fixedarray<i32, 4> = [0, self.newest * 288, 720, 288];
+        unsafe {
+            SDL_UpdateTexture(self.texture, &mut rect[0], chips.shown, 720 * 4);
+        }
+    }
+
+    /// @brief Draw the pictures; `weight` is the share of the newest one.
+    pub fn draw(self: &mut Self, weight: f64) -> void {
+        var w: i32 = 0;
+        var h: i32 = 0;
+        unsafe {
+            SDL_GetCurrentRenderOutputSize(self.renderer, &mut w, &mut h);
+            // A TV shows 52 microseconds of each line, 737.8 pixels, in a 4:3 picture.
+            let shape: f32 = f32(4.0 / 3.0 * 720.0 / 737.8);
+            var width: f32 = f32(w);
+            var height: f32 = f32(h);
+            if width > height * shape {
+                width = height * shape;
+            } else {
+                height = width / shape;
+            }
+            var rect: fixedarray<f32, 4> = [(f32(w) - width) / f32(2.0), (f32(h) - height) / f32(2.0),
+                                            width, height];
+            let u: ptr<f32> = self.uniforms;
+            u[0] = width;
+            u[1] = height;
+            u[2] = f32(self.look.filter);
+            u[3] = f32(weight);
+            u[4] = f32(self.newest);
+            u[5] = self.laced ? f32(1.0) : f32(0.0);
+            u[6] = self.long_field ? f32(1.0) : f32(0.0);
+            u[7] = self.look.brightness;
+            u[8] = self.look.scanlines;
+            u[9] = self.look.curvature;
+            u[10] = self.look.mask;
+            u[11] = self.look.glow;
+            u[12] = self.look.softness;
+            u[13] = self.look.vignette;
+            SDL_SetRenderDrawColor(self.renderer, 0u8, 0u8, 0u8, 255u8);
+            SDL_RenderClear(self.renderer);
+            SDL_SetGPURenderStateFragmentUniforms(self.state, 0u32, u, 64u32);
+            SDL_SetGPURenderState(self.renderer, self.state);
+            SDL_RenderTexture(self.renderer, self.texture, Screen::null(), &mut rect[0]);
+            SDL_SetGPURenderState(self.renderer, Screen::null());
+        }
+    }
+
+    /// @brief Show what was drawn. Waits for the display refresh.
+    pub fn present(self: &mut Self) -> void {
+        unsafe {
+            SDL_RenderPresent(self.renderer);
+        }
+    }
+
+    /// @brief Colour (RRGGBB) of a pixel that was drawn.
+    pub fn pixel(self: &Self, x: i32, y: i32) -> u32 {
+        var part: fixedarray<u8, 4> = {};
+        unsafe {
+            let surface: ptr<u8> = SDL_RenderReadPixels(self.renderer, Screen::null());
+            SDL_ReadSurfacePixel(surface, x, y, &mut part[0], &mut part[1], &mut part[2], &mut part[3]);
+            SDL_DestroySurface(surface);
+        }
+        return (u32(part[0]) << 16) | (u32(part[1]) << 8) | u32(part[2]);
+    }
+
+    /// @brief Write what was drawn to a PNG file. Returns an error message or "".
+    pub fn save(self: &mut Self, path: str8) -> str8 {
+        unsafe {
+            let surface: ptr<u8> = SDL_RenderReadPixels(self.renderer, Screen::null());
+            if Screen::missing(surface) || !SDL_SavePNG(surface, path) {
+                return SDL_GetError();
+            }
+            SDL_DestroySurface(surface);
+        }
+        return "";
+    }
+}

@@ -1,15 +1,25 @@
 # Unit tests (#[test] functions). ctest compiles and runs each in its own directory.
 # -O0 compiles several times faster and checks narrow_cast; the vectors below cover the
 # optimized build.
-foreach(name bus_tests chip_tests cpu_tests)
+foreach(name bus_tests chip_tests cpu_tests display_tests pacing_tests screen_tests)
     set(workdir "${CMAKE_BINARY_DIR}/run/${name}")
     file(MAKE_DIRECTORY "${workdir}")
+    set(flags)
+    if(name STREQUAL "screen_tests")
+        set(flags ${MLA500_SDL_FLAGS})
+    endif()
     add_test(NAME ${name}
-        COMMAND ${MLA500_MLANG} -O0 --tests "${CMAKE_CURRENT_SOURCE_DIR}/${name}.mla"
+        COMMAND ${MLA500_MLANG} -O0 ${flags} --tests "${CMAKE_CURRENT_SOURCE_DIR}/${name}.mla"
         WORKING_DIRECTORY "${workdir}")
     set_tests_properties(${name} PROPERTIES LABELS unit)
 endforeach()
 
+# Machines without a usable GPU, such as some virtual ones, cannot run the filters.
+set_tests_properties(screen_tests PROPERTIES SKIP_REGULAR_EXPRESSION "no GPU")
+
+add_test(NAME cli_bad_filter COMMAND "${CMAKE_BINARY_DIR}/mla500" --demo --glow 101)
+set_tests_properties(cli_bad_filter PROPERTIES LABELS unit
+    PASS_REGULAR_EXPRESSION "--glow must be a whole number from 0 to 100")
 add_test(NAME cli_version COMMAND "${CMAKE_BINARY_DIR}/mla500" --version)
 set_tests_properties(cli_version PROPERTIES LABELS unit PASS_REGULAR_EXPRESSION "^mla500 ${PROJECT_VERSION}\n")
 

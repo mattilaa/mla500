@@ -1,0 +1,155 @@
+/// \file demo.mla
+/// \brief Built-in test program: a scrolling picture with a copper sky, for judging motion
+/// and filters without a Kickstart ROM.
+///
+/// The picture repeats every 320 pixels in a bitmap 672 pixels wide. A vertical blank
+/// handler in ROM moves it by two pixels a frame through the copper list and BPLCON1.
+
+mod amiga::bus;
+use amiga::bus::*;
+
+pub struct Demo {
+    var at: u32;
+};
+
+impl Demo {
+    fn put(self: &mut Self, bus: &mut Bus, words: list<i32>) -> void {
+        for word in words {
+            bus.poke16(self.at, u32(word));
+            self.at += 2u32;
+        }
+    }
+
+    // Colour 0-7 of the picture at (x, y): lettering over two shaded balls, 160 lines.
+    fn dot(x: i64, y: i64) -> u32 {
+        let letters: fixedarray<i32, 42> = [
+            17, 27, 21, 21, 17, 17, 17,  16, 16, 16, 16, 16, 16, 31,  14, 17, 17, 31, 17, 17, 17,
+            31, 16, 30, 1, 1, 17, 14,    14, 17, 19, 21, 25, 17, 14,  14, 17, 19, 21, 25, 17, 14];
+        let column: i64 = (x - 52) / 6;
+        let row: i64 = (y - 59) / 6;
+        if x >= 52 && column < 36 && y >= 59 && row < 7 && column % 6 < 5 {
+            let bits: i32 = letters[column / 6 * 7 + row];
+            if ((bits >> i32(4 - column % 6)) & 1) != 0 {
+                return 7u32;
+            }
+        }
+        var ball: i64 = 0;
+        while ball < 2 {
+            let dx: i64 = x - (ball == 0 ? 70 : 250);
+            let dy: i64 = y - (ball == 0 ? 60 : 98);
+            if dx * dx + dy * dy < 56 * 56 {
+                // Shade by the distance from a highlight at the upper left.
+                let lx: i64 = dx + 20;
+                let ly: i64 = dy + 20;
+                let shade: i64 = (lx * lx + ly * ly) / 1250;
+                return u32(6 - (shade > 5 ? 5 : shade));
+            }
+            ball += 1;
+        }
+        return 0u32;
+    }
+
+    /// @brief Load the demo: chip RAM contents, and a ROM that starts it.
+    pub fn install(bus: &mut Bus) -> void {
+        // Give RAM the low addresses while it is filled in.
+        bus.poke16(0xBFE200u32, 3u32);
+        bus.poke16(0xBFE000u32, 2u32);
+        var plane: u32 = 0u32;
+        while plane < 3u32 {
+            var y: i64 = 0;
+            while y < 160 {
+                var x: i64 = 0;
+                while x < 672 {
+                    var word: u32 = 0u32;
+                    var k: i64 = 0;
+                    while k < 16 {
+                        word = (word << 1) | ((Demo::dot((x + k) % 320, y) >> plane) & 1u32);
+                        k += 1;
+                    }
+                    bus.poke16(0x2000u32 + plane * 13440u32 + u32(y * 84 + x / 8), word);
+                    x += 16;
+                }
+                y += 1;
+            }
+            plane += 1u32;
+        }
+
+        // Copper list. It waits for line 28 (hex) so that the handler below, which changes
+        // the BPLCON1 value at 1006 and the pointers at 100A, 1012 and 101A, is done.
+        var d: Demo {};
+        d.at = 0x1000u32;
+        d.put(&mut bus, [0x2801, 0xFFFE, 0x0102, 0x0000, 0x00E2, 0x2000, 0x00E0, 0x0000,
+                         0x00E6, 0x5480, 0x00E4, 0x0000, 0x00EA, 0x8900, 0x00E8, 0x0000,
+                         0x0100, 0x0200]);
+        var line: i32 = 0x2C;
+        while line < 0x12C {
+            if line == 0x100 {
+                d.put(&mut bus, [0xFFDF, 0xFFFE]);
+            }
+            let blue: i32 = 3 + (line - 0x2C) / 22;
+            let green: i32 = (line - 0x2C) / 32;
+            d.put(&mut bus, [((line & 255) << 8) | 15, 0xFFFE, 0x0180, (green << 4) | blue]);
+            if line == 0x5C {
+                d.put(&mut bus, [0x0100, 0x3200]);
+            }
+            if line == 0xFC {
+                d.put(&mut bus, [0x0100, 0x0200]);
+            }
+            line += 4;
+        }
+        d.put(&mut bus, [0x2C01, 0xFFFE, 0x0180, 0x0000, 0xFFFF, 0xFFFE]);
+
+        // Kept in chip RAM and copied to ROM, where the 68000 starts.
+        let start: u32 = 0x0C000u32;
+        d.at = start;
+        d.put(&mut bus, [0x0007, 0xFFF0, 0x00F8, 0x0010, 0, 0, 0, 0,
+            0x13FC, 0x0003, 0x00BF, 0xE201,  // F80010 move.b #3,$BFE201
+            0x13FC, 0x0002, 0x00BF, 0xE001,  // F80018 move.b #2,$BFE001
+            0x21FC, 0x00F8, 0x00C0, 0x006C,  // F80020 move.l #$F800C0,$6C.w
+            0x4DF9, 0x00DF, 0xF000,          // F80028 lea $DFF000,a6
+            0x41FA, 0x0018,                  // F8002E lea F80048(pc),a0
+            0x3218,                          // F80032 move.w (a0)+,d1
+            0x6B06,                          // F80034 bmi.s F8003C
+            0x3D98, 0x1000,                  // F80036 move.w (a0)+,0(a6,d1.w)
+            0x60F6,                          // F8003A bra.s F80032
+            0x7E00,                          // F8003C moveq #0,d7
+            0x4E72, 0x2000,                  // F8003E stop #$2000
+            0x60FA,                          // F80042 bra.s F8003E
+            0, 0,
+            // F80048: register, value
+            0x008E, 0x2C81, 0x0090, 0x2CC1, 0x0092, 0x0030, 0x0094, 0x00D0,
+            0x0108, 0x002A, 0x010A, 0x002A, 0x0080, 0x0000, 0x0082, 0x1000,
+            0x0182, 0x0502, 0x0184, 0x0813, 0x0186, 0x0B24, 0x0188, 0x0E53,
+            0x018A, 0x0F97, 0x018C, 0x0FDC, 0x018E, 0x0FFF, 0x0096, 0x8380,
+            0x009A, 0xC020, 0xFFFF]);
+        d.at = start + 0xC0u32;
+        d.put(&mut bus, [
+            0x5447,                          // addq.w #2,d7
+            0x0C47, 0x0140,                  // cmpi.w #320,d7
+            0x6602,                          // bne.s *+4
+            0x7E00,                          // moveq #0,d7
+            0x3207,                          // move.w d7,d1
+            0x4641,                          // not.w d1
+            0x0241, 0x000F,                  // andi.w #15,d1
+            0x3401,                          // move.w d1,d2
+            0xE94A,                          // lsl.w #4,d2
+            0x8242,                          // or.w d2,d1
+            0x31C1, 0x1006,                  // move.w d1,$1006.w
+            0x3007,                          // move.w d7,d0
+            0xE848,                          // lsr.w #4,d0
+            0xD040,                          // add.w d0,d0
+            0x0640, 0x2000,                  // addi.w #$2000,d0
+            0x31C0, 0x100A,                  // move.w d0,$100A.w
+            0x0640, 0x3480,                  // addi.w #13440,d0
+            0x31C0, 0x1012,                  // move.w d0,$1012.w
+            0x0640, 0x3480,                  // addi.w #13440,d0
+            0x31C0, 0x101A,                  // move.w d0,$101A.w
+            0x33FC, 0x0020, 0x00DF, 0xF09C,  // move.w #$0020,INTREQ
+            0x4E73]);                        // rte
+        var k: u32 = 0u32;
+        while k < 0x140u32 {
+            bus.poke_rom(i64(k), bus.peek16(start + k));
+            k += 2u32;
+        }
+    }
+}

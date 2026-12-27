@@ -1,0 +1,174 @@
+/// \file screen_tests.mla
+/// \brief Display filters, drawn off screen by the GPU. Prints "no GPU" where there is none.
+
+mod std::testing;
+mod std::strbuf;
+mod amiga::sys;
+mod amiga::custom;
+mod video::shader;
+mod video::screen;
+use std::testing::*;
+use std::strbuf::len;
+use amiga::sys::*;
+use amiga::custom::*;
+use video::screen::*;
+
+fn chips() -> Custom {
+    var c: Custom {};
+    c.power_on(alloc_bytes(0x80000));
+    return c;
+}
+
+fn fill(c: &mut Custom, x: i64, y: i64, w: i64, h: i64, color: u32) -> void {
+    unsafe {
+        var row: i64 = y;
+        while row < y + h {
+            var column: i64 = x;
+            while column < x + w {
+                c.shown[row * 720 + column] = color;
+                column += 1;
+            }
+            row += 1;
+        }
+    }
+}
+
+fn look(filter: i32) -> Look {
+    var l: Look {};
+    l.filter = filter;
+    l.brightness = f32(1.0);
+    return l;
+}
+
+// 1499 x 1152 has the shape of the picture: 2.083 x 4 display pixels per Amiga pixel.
+fn opened(l: Look) -> Screen {
+    var s: Screen {};
+    let problem: str8 = s.open_offscreen(l, 1499, 1152);
+    if len(problem) > 0 {
+        println!("no GPU: {}", problem);
+        s.open = false;
+    }
+    return s;
+}
+
+fn close_to(expected: u32, actual: u32) -> void {
+    var shift: u32 = 0u32;
+    while shift < 24u32 {
+        let difference: i64 = i64((expected >> shift) & 255u32) - i64((actual >> shift) & 255u32);
+        expect_true(difference <= 2 && difference >= -2);
+        shift += 8u32;
+    }
+}
+
+#[test]
+fn test_raw_and_sharp_keep_colors() -> void {
+    var c: Custom = chips();
+    fill(&mut c, 0, 0, 720, 288, 0xFE224466u32);
+    fill(&mut c, 360, 100, 2, 1, 0xFEFF8811u32);
+    var s: Screen = opened(look(0));
+    if s.open {
+        var filter: i32 = 0;
+        while filter < 3 {
+            s.look.filter = filter;
+            s.upload(&c);
+            s.draw(1.0);
+            close_to(0x224466u32, s.pixel(100, 100));
+            close_to(0xFF8811u32, s.pixel(751, 402));
+            close_to(0x224466u32, s.pixel(751, 406));
+            close_to(0x224466u32, s.pixel(757, 402));
+            filter += 1;
+        }
+    }
+}
+
+#[test]
+fn test_blending_mixes_light() -> void {
+    var c: Custom = chips();
+    fill(&mut c, 0, 0, 720, 288, 0xFE000000u32);
+    var s: Screen = opened(look(0));
+    if s.open {
+        s.upload(&c);
+        fill(&mut c, 0, 0, 720, 288, 0xFEFFFFFFu32);
+        s.upload(&c);
+        s.draw(0.0);
+        close_to(0x000000u32, s.pixel(700, 500));
+        s.draw(1.0);
+        close_to(0xFFFFFFu32, s.pixel(700, 500));
+        // Half the light is 186 of 255, not 128.
+        s.draw(0.5);
+        close_to(0xBABABAu32, s.pixel(700, 500));
+    }
+}
+
+#[test]
+fn test_interlaced_fields_are_woven() -> void {
+    var c: Custom = chips();
+    var s: Screen = opened(look(0));
+    if s.open {
+        c.shown_laced = true;
+        c.shown_long = true;
+        fill(&mut c, 0, 0, 720, 288, 0xFFFF0000u32);
+        s.upload(&c);
+        c.shown_long = false;
+        fill(&mut c, 0, 0, 720, 288, 0xFF0000FFu32);
+        s.upload(&c);
+        s.draw(1.0);
+        // Two display lines per Amiga line. The long field is the upper one.
+        close_to(0xFF0000u32, s.pixel(700, 400));
+        close_to(0x0000FFu32, s.pixel(700, 402));
+        close_to(0xFF0000u32, s.pixel(700, 404));
+    }
+}
+
+#[test]
+fn test_smooth_cuts_staircases_but_keeps_square_corners() -> void {
+    var c: Custom = chips();
+    fill(&mut c, 0, 0, 720, 288, 0xFE000000u32);
+    // A staircase going down to the right, white below it.
+    var k: i64 = 0;
+    while k < 40 {
+        fill(&mut c, 200, 100 + k, 2 * k + 2, 1, 0xFEFFFFFFu32);
+        k += 1;
+    }
+    fill(&mut c, 500, 100, 40, 40, 0xFEFFFFFFu32);
+    var s: Screen = opened(look(1));
+    if s.open {
+        s.upload(&c);
+        s.draw(1.0);
+        // Upper right corner of step 20: Amiga pixel (240, 120) from 499.6 to 503.8.
+        close_to(0xFFFFFFu32, s.pixel(502, 480));
+        close_to(0xFFFFFFu32, s.pixel(1041, 400));
+        s.look.filter = 2;
+        s.draw(1.0);
+        expect_true((s.pixel(502, 480) & 255u32) < 200u32);
+        close_to(0xFFFFFFu32, s.pixel(1042, 400));
+    }
+}
+
+#[test]
+fn test_tube_has_scanlines_stripes_and_dark_corners() -> void {
+    var c: Custom = chips();
+    fill(&mut c, 0, 0, 720, 288, 0xFE808080u32);
+    var s: Screen = opened(look(3));
+    if s.open {
+        s.upload(&c);
+        s.draw(1.0);
+        // All effects off: even, and as bright as the original.
+        let plain: u32 = s.pixel(700, 401) & 255u32;
+        expect_true(plain > 0x78u32 && plain < 0x88u32);
+        s.look.scanlines = f32(1.0);
+        s.draw(1.0);
+        expect_true((s.pixel(700, 402) & 255u32) > (s.pixel(700, 400) & 255u32) + 40u32);
+        s.look.scanlines = f32(0.0);
+        s.look.mask = f32(0.5);
+        s.draw(1.0);
+        // Pixel 699 is a red stripe, 700 a green one.
+        expect_true((s.pixel(699, 402) >> 16) > (s.pixel(699, 402) & 255u32) + 30u32);
+        expect_true((s.pixel(700, 402) >> 16) + 30u32 < ((s.pixel(700, 402) >> 8) & 255u32));
+        s.look.mask = f32(0.0);
+        s.look.curvature = f32(1.0);
+        s.draw(1.0);
+        close_to(0x000000u32, s.pixel(3, 3));
+        expect_true((s.pixel(750, 576) & 255u32) > 0x78u32);
+    }
+}

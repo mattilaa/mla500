@@ -1,0 +1,208 @@
+/// \file shader.mla
+/// \brief Metal fragment shader with the display filters.
+
+/// The texture holds the last two pictures, one above the other. Colours are mixed in
+/// linear light. Uniforms are in the order `Screen::draw` writes them.
+pub fn shader_source() -> str8 {
+    return "
+#include <metal_stdlib>
+using namespace metal;
+
+struct Settings {
+    float2 output;      // size of the drawn picture in display pixels
+    float filter;       // 0 raw, 1 sharp, 2 smooth, 3 crt
+    float weight;       // share of the newest picture
+    float newest;       // 0 upper half of the texture, 1 lower half
+    float laced;
+    float long_field;
+    float brightness;
+    float scanlines, curvature, mask, glow;
+    float softness, vignette, unused1, unused2;
+};
+
+struct Input {
+    float4 color [[user(locn0)]];
+    float2 uv [[user(locn1)]];
+};
+
+struct Picture {
+    texture2d<float> pixels;
+    constant Settings &s;
+
+    float rows() const { return s.laced > 0.5 ? 576.0 : 288.0; }
+
+    static float3 linear(float3 c) { return pow(c, float3(2.2)); }
+
+    float4 stored(int x, int y, bool newest) const {
+        int half_index = (s.newest > 0.5) == newest ? 1 : 0;
+        return pixels.read(uint2(clamp(x, 0, 719), clamp(y, 0, 287) + half_index * 288));
+    }
+
+    // Linear colour. Interlaced fields are woven together: the long one has the upper lines.
+    float3 at(int x, int y) const {
+        if (s.laced > 0.5) {
+            y = clamp(y, 0, 575);
+            bool upper = (y & 1) == 0;
+            return linear(stored(x, y >> 1, upper == (s.long_field > 0.5)).rgb);
+        }
+        float3 now = linear(stored(x, y, true).rgb);
+        return s.weight > 0.999 ? now : mix(linear(stored(x, y, false).rgb), now, s.weight);
+    }
+
+    // Low resolution pixels are two texels wide and marked in the alpha channel.
+    int pixel_width(int x, int y) const {
+        return stored(x, s.laced > 0.5 ? y >> 1 : y, true).a < 0.998 ? 2 : 1;
+    }
+
+    // Pixels with even edges at any scale: only display pixels on an edge are mixed.
+    float3 sharp(float2 p) const {
+        float2 step_size = float2(720.0, rows()) / s.output;
+        float2 q = p - 0.5;
+        int2 i = int2(floor(q));
+        float2 f = saturate((fract(q) - 0.5) / step_size + 0.5);
+        return mix(mix(at(i.x, i.y), at(i.x + 1, i.y), f.x),
+                   mix(at(i.x, i.y + 1), at(i.x + 1, i.y + 1), f.x), f.y);
+    }
+
+    static float differ(float3 a, float3 b) {
+        float3 d = abs(sqrt(a) - sqrt(b));
+        return dot(d, float3(0.30, 0.50, 0.20)) + max(d.r, max(d.g, d.b)) * 0.2;
+    }
+
+    static bool same(float3 a, float3 b) { return differ(a, b) < 0.05; }
+
+    // The xBR method: look for edges that pass a corner of the pixel diagonally, at 45
+    // degrees or a 2:1 slope, and let the colour beyond the edge take over that corner.
+    float3 follow_edges(float2 p, float width) const {
+        int y = int(floor(p.y));
+        int w = pixel_width(int(floor(p.x)), y);
+        float px = p.x / float(w);
+        int x = int(floor(px));
+        float2 f = float2(fract(px), fract(p.y));
+
+        float3 near[5][5];
+        for (int j = 0; j < 5; j++)
+            for (int i = 0; i < 5; i++)
+                if (abs(i - 2) + abs(j - 2) < 4) near[j][i] = at((x + i - 2) * w, y + j - 2);
+
+        float3 E = near[2][2];
+        float3 result = E;
+        // Each corner is treated as the lower right one. (dx, dy) is the direction to it.
+        for (int k = 0; k < 4; k++) {
+            int dx = (k & 1) ? 1 : -1;
+            int dy = (k & 2) ? 1 : -1;
+            #define N(i, j) near[2 + (j) * dy][2 + (i) * dx]
+            float3 F = N(1, 0), H = N(0, 1);
+            if (same(E, F) || same(E, H)) continue;
+            float3 B = N(0, -1), C = N(1, -1), D = N(-1, 0), G = N(-1, 1), I = N(1, 1);
+            float3 F4 = N(2, 0), I4 = N(2, 1), H5 = N(0, 2), I5 = N(1, 2);
+            #undef N
+            float along = differ(E, C) + differ(E, G) + differ(I, H5) + differ(I, F4) + 4.0 * differ(H, F);
+            float across = differ(H, D) + differ(H, I5) + differ(F, I4) + differ(F, B) + 4.0 * differ(E, I);
+            if (along >= across) continue;
+            // Keep the corners of rectangles and letters square.
+            bool diagonal = (!same(F, B) && !same(F, C)) || (!same(H, D) && !same(H, G)) ||
+                (same(E, I) && ((!same(F, F4) && !same(F, I4)) || (!same(H, H5) && !same(H, I5)))) ||
+                same(E, G) || same(E, C);
+            if (!diagonal) continue;
+
+            float2 q = float2(dx > 0 ? f.x : 1.0 - f.x, dy > 0 ? f.y : 1.0 - f.y);
+            float cover = smoothstep(-width, width, q.x + q.y - 1.5);
+            float flat = differ(F, G), steep = differ(H, C);
+            if (2.0 * flat <= steep && !same(E, G) && !same(D, G))
+                cover = max(cover, smoothstep(-width, width, 0.5 * q.x + q.y - 1.0));
+            if (2.0 * steep <= flat && !same(E, C) && !same(B, C))
+                cover = max(cover, smoothstep(-width, width, q.x + 0.5 * q.y - 1.0));
+            result = mix(result, differ(E, F) <= differ(E, H) ? F : H, cover);
+        }
+        return result;
+    }
+
+    float3 smooth(float2 p) const {
+        float2 step_size = float2(720.0, rows()) / s.output;
+        float3 sum = 0.0;
+        for (int k = 0; k < 4; k++)
+            sum += follow_edges(p + (float2(k & 1, k >> 1) - 0.5) * 0.5 * step_size, step_size.y * 0.4);
+        return sum / 4.0;
+    }
+
+    // One scanline: the beam smears pixels sideways.
+    float3 scanline(float x, int y) const {
+        float sigma = mix(0.35, 2.2, s.softness);
+        int center = int(floor(x));
+        float3 sum = 0.0;
+        float total = 0.0;
+        for (int i = -5; i <= 5; i++) {
+            float d = float(center + i) + 0.5 - x;
+            float w = exp(-d * d / (2.0 * sigma * sigma));
+            sum += at(center + i, y) * w;
+            total += w;
+        }
+        return sum / total;
+    }
+
+    float3 tube(float2 uv) const {
+        // Bulging glass: the picture is pulled in towards the corners.
+        float2 c = uv * 2.0 - 1.0;
+        c *= 1.0 + s.curvature * 0.12 * c.yx * c.yx;
+        float2 edge = 1.0 - abs(c);
+        float2 bent = c * 0.5 + 0.5;
+        float radius = 0.02 + 0.08 * s.curvature;
+        float2 corner = max(radius - edge, 0.0);
+        float inside = s.curvature > 0.0
+            ? 1.0 - smoothstep(radius - 0.006, radius, length(corner)) : 1.0;
+        if (inside <= 0.0) return 0.0;
+
+        // Scanlines need about three display pixels per line, or they turn into moire.
+        float lines = rows();
+        float strength = s.scanlines * smoothstep(1.5, 3.0, s.output.y / lines);
+        float2 p = bent * float2(720.0, lines);
+        int row = int(floor(p.y));
+        float3 color = 0.0;
+        for (int j = -2; j <= 2; j++) {
+            float3 beam = scanline(p.x, row + j);
+            // A brighter beam is wider. The area under it stays the same.
+            float3 sigma = mix(0.55, 0.2, strength) * (1.0 + strength * 0.5 * sqrt(beam));
+            float d = float(row + j) + 0.5 - p.y;
+            color += beam * exp(-d * d / (2.0 * sigma * sigma)) / (sigma * 2.5066);
+        }
+
+        if (s.glow > 0.0) {
+            float3 wide = 0.0;
+            float total = 0.0;
+            for (int j = -3; j <= 3; j++)
+                for (int i = -3; i <= 3; i++) {
+                    float w = exp(-float(i * i + j * j) / 5.0);
+                    wide += at(int(p.x) + i * 5, row + j * 2 * int(lines / 288.0)) * w;
+                    total += w;
+                }
+            color += wide / total * s.glow * 0.5;
+        }
+
+        // Aperture grille: red, green and blue stripes in display pixels.
+        float stripe = max(1.0, round(s.output.y / 1400.0));
+        int phosphor = int(floor(uv.x * s.output.x / stripe)) % 3;
+        float3 grille = 1.0 - s.mask;
+        grille[phosphor] = 1.0;
+        color *= grille / (1.0 - s.mask * 2.0 / 3.0);
+
+        float2 v = bent * (1.0 - bent) * 4.0;
+        color *= mix(1.0, pow(max(v.x * v.y, 0.0), 0.3), s.vignette);
+        return color * inside;
+    }
+};
+
+fragment float4 main0(Input in [[stage_in]], constant Settings &s [[buffer(0)]],
+                      texture2d<float> pixels [[texture(0)]], sampler unused [[sampler(0)]])
+{
+    Picture picture{pixels, s};
+    float2 p = in.uv * float2(720.0, picture.rows());
+    float3 color;
+    if (s.filter > 2.5) color = picture.tube(in.uv);
+    else if (s.filter > 1.5) color = picture.smooth(p);
+    else if (s.filter > 0.5) color = picture.sharp(p);
+    else color = picture.at(int(p.x), int(p.y));
+    return float4(pow(saturate(color * s.brightness), float3(1.0 / 2.2)), 1.0);
+}
+";
+}

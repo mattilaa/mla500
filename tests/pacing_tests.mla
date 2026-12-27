@@ -1,0 +1,84 @@
+/// \file pacing_tests.mla
+/// \brief Amiga frames per display refresh, blending weights and refresh rate measurement.
+
+mod std::testing;
+mod video::pacing;
+use std::testing::*;
+use video::pacing::*;
+
+fn near(expected: f64, actual: f64) -> void {
+    let difference: f64 = expected - actual;
+    expect_true(difference < 0.01 && difference > -0.01);
+}
+
+#[test]
+fn test_lock_gives_every_frame_the_same_number_of_refreshes() -> void {
+    let rates: list<f64> = [60.0, 59.94, 120.0, 50.0, 100.0, 144.0, 240.0];
+    let repeats: list<i64> = [1, 1, 2, 1, 2, 3, 4];
+    var k: i64 = 0;
+    while k < 7 {
+        var p: Pacer = Pacer::new(rates[k], true);
+        expect_true(p.locked);
+        near(rates[k] / f64(repeats[k]), p.frame_rate());
+        var n: i64 = 0;
+        while n < 24 {
+            expect_eq_i64(n % repeats[k] == 0 ? 1 : 0, p.next());
+            near(1.0, p.weight());
+            n += 1;
+        }
+        k += 1;
+    }
+}
+
+#[test]
+fn test_no_lock_when_the_speed_would_be_far_off() -> void {
+    let p: Pacer = Pacer::new(75.0, true);
+    expect_false(p.locked);
+    near(Pacer::pal_rate(), p.frame_rate());
+}
+
+#[test]
+fn test_original_speed_on_60_hz() -> void {
+    var p: Pacer = Pacer::new(60.0, false);
+    var frames: i64 = 0;
+    var newest: f64 = 0.0;
+    var n: i64 = 0;
+    while n < 6000 {
+        let count: i64 = p.next();
+        expect_true(count <= 1);
+        // Weights are the average position in time: it advances evenly.
+        frames += count;
+        let position: f64 = f64(frames) + p.phase;
+        near(0.832, position - newest);
+        newest = position;
+        expect_true(p.weight() >= 0.0 && p.weight() <= 1.0);
+        n += 1;
+    }
+    expect_true(frames >= 4991 && frames <= 4992);
+}
+
+#[test]
+fn test_measured_rate_replaces_a_wrong_one() -> void {
+    // Reported as 120 Hz, but really 60, as in low power mode.
+    var p: Pacer = Pacer::new(120.0, true);
+    expect_eq_i64(2, p.repeats);
+    var now: i64 = 1000000000;
+    var n: i64 = 0;
+    while n < 130 {
+        p.measure(now, true);
+        now += 16666667;
+        n += 1;
+    }
+    expect_eq_i64(1, p.repeats);
+    near(60.0, p.refresh);
+    // A pause is not a slow refresh.
+    p.measure(0, true);
+    now += 5000000000;
+    n = 0;
+    while n < 130 {
+        p.measure(now, true);
+        now += 16666667;
+        n += 1;
+    }
+    near(60.0, p.refresh);
+}

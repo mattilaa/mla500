@@ -1,10 +1,16 @@
 /// \file custom.mla
-/// \brief Custom chips (DFF000): register file, interrupts, PAL beam and DMA slots.
+/// \brief Custom chips (DFF000): registers, interrupts, beam, copper, bitplanes and colours.
 ///
 /// A raster line is 227 colour clocks (two CPU cycles each), and the chip bus serves one
-/// access per colour clock. `slot_taken` tells which ones DMA uses. Only refresh and
-/// bitplane DMA are counted: disk, audio, sprites, copper and blitter are not emulated yet,
-/// and bitplane slots are reserved without fetching any data.
+/// access per colour clock. `tick` runs one: a DMA slot, then four high resolution pixels.
+/// `slot_taken` tells the CPU which slots it has to wait for. Disk, audio, sprite and
+/// blitter DMA are not emulated yet.
+///
+/// Pictures are 720 x 288 pixels per field, 0xAARRGGBB, starting 20 low resolution pixels
+/// left of and 19 lines above a standard display window. Low resolution pixels are doubled.
+
+mod amiga::sys;
+use amiga::sys::*;
 
 pub struct Custom {
     var regs: fixedarray<u16, 256>;
@@ -22,10 +28,38 @@ pub struct Custom {
     var hires: bool;
     var fetch_start: u32;
     var fetch_span: u32;
+    var in_lines: bool;
+    var pointers: fixedarray<u32, 8>;
+
+    // Chip RAM, owned by the bus.
+    var chip: ptr<u8>;
+    // Colour clock that `tick` will run next.
+    var h: u32;
+
+    // Copper: 0 stopped, 1 fetching the first word, 2 the second, 3 waiting, 4 waking up.
+    var copper_state: u32;
+    var copper_pc: u32;
+    var copper_first: u32;
+    var copper_second: u32;
+
+    // Bitplane bits (plane 1 in bit 0) of the pixels ahead of the beam, consumed as drawn.
+    var ahead: fixedarray<u8, 1024>;
+    var colors: fixedarray<u32, 64>;
+    var held: u32;
+    // Two pictures: one being drawn, one complete.
+    var picture: ptr<u32>;
+    var shown: ptr<u32>;
+    var shown_long: bool;
+    var shown_laced: bool;
 };
 
 impl Custom {
-    pub fn power_on(self: &mut Self) -> void {
+    pub fn power_on(self: &mut Self, chip: ptr<u8>) -> void {
+        self.chip = chip;
+        unsafe {
+            self.picture = ptr_from_address<u32>(ptr_address(alloc_bytes(720 * 288 * 4)));
+            self.shown = ptr_from_address<u32>(ptr_address(alloc_bytes(720 * 288 * 4)));
+        }
         self.long_frame = true;
         self.reset();
     }
@@ -41,6 +75,12 @@ impl Custom {
         self.intreq = 0u32;
         self.cia_lines = 0u32;
         self.ipl = 0u32;
+        self.copper_state = 0u32;
+        k = 0;
+        while k < 32 {
+            self.set_color(k, 0u32);
+            k += 1;
+        }
         self.update_fetch();
     }
 
@@ -95,29 +135,267 @@ impl Custom {
         if wrapped {
             self.line = 0u32;
             self.frames += 1;
+            self.finish_picture();
             // Interlace alternates 313 and 312 line fields.
             if (self.regs[0x100 / 2] & 4u16) != 0u16 {
                 self.long_frame = !self.long_frame;
             }
             self.request_interrupt(0x0020u32);
+            // The copper restarts at COP1LC in every vertical blank.
+            self.copper_jump(0x080);
         }
         self.update_fetch();
         return wrapped;
+    }
+
+    fn finish_picture(self: &mut Self) -> void {
+        let done: ptr<u32> = self.picture;
+        self.picture = self.shown;
+        self.shown = done;
+        self.shown_long = self.long_frame;
+        self.shown_laced = (self.regs[0x100 / 2] & 4u16) != 0u16;
+    }
+
+    /// @brief Run one colour clock. Returns 1 at the end of a line, 2 at the end of a frame.
+    pub fn tick(self: &mut Self) -> u32 {
+        let h: u32 = self.h;
+        let plane: u32 = self.plane_slot(h);
+        if plane != 0u32 {
+            self.fetch_plane(plane, h);
+        } else if self.copper_state != 0u32 && (h & 1u32) == 0u32 && h != 0xE2u32 {
+            self.run_copper(h);
+        }
+        self.draw(h);
+        self.h = h + 1u32;
+        if h < 226u32 {
+            return 0u32;
+        }
+        self.h = 0u32;
+        return self.next_line() ? 2u32 : 1u32;
+    }
+
+    fn chip_word(self: &Self, addr: u32) -> u32 {
+        let at: i64 = i64(addr & 0x7FFFEu32);
+        unsafe {
+            return (u32(self.chip[at]) << 8) | u32(self.chip[at + 1]);
+        }
+    }
+
+    fn long_register(self: &Self, reg: i64) -> u32 {
+        return (u32(self.regs[reg / 2]) << 16) | u32(self.regs[reg / 2 + 1]);
+    }
+
+    // ---- copper ----
+
+    fn copper_jump(self: &mut Self, location: i64) -> void {
+        self.copper_pc = self.long_register(location);
+        self.copper_state = 1u32;
+    }
+
+    fn copper_enabled(self: &Self) -> bool {
+        return (self.regs[0x096 / 2] & 0x0280u16) == 0x0280u16;
+    }
+
+    fn copper_fetch(self: &mut Self) -> u32 {
+        let word: u32 = self.chip_word(self.copper_pc);
+        self.copper_pc += 2u32;
+        return word;
+    }
+
+    /// @brief Compare the beam with a WAIT or SKIP position. The blitter is always finished.
+    fn copper_reached(self: &Self, h: u32) -> bool {
+        let mask: u32 = (self.copper_second & 0x7FFEu32) | 0x8000u32;
+        let beam: u32 = (((self.line & 255u32) << 8) | h) & mask;
+        return beam >= (self.copper_first & mask & 0xFFFEu32);
+    }
+
+    fn run_copper(self: &mut Self, h: u32) -> void {
+        if !self.copper_enabled() {
+            return;
+        }
+        switch self.copper_state {
+            case 1u32: {
+                self.copper_first = self.copper_fetch();
+                self.copper_state = 2u32;
+            }
+            case 2u32: {
+                self.copper_second = self.copper_fetch();
+                self.copper_state = 1u32;
+                if (self.copper_first & 1u32) == 0u32 {
+                    self.copper_move();
+                } else if (self.copper_second & 1u32) == 0u32 {
+                    self.copper_state = 3u32;
+                } else if self.copper_reached(h) {
+                    self.copper_pc += 4u32;
+                }
+            }
+            case 3u32: {
+                if self.copper_reached(h) {
+                    self.copper_state = 4u32;
+                }
+            }
+            default: { self.copper_state = 1u32; }
+        }
+    }
+
+    fn copper_move(self: &mut Self) -> void {
+        let reg: u32 = self.copper_first & 510u32;
+        // COPCON bit 1 lets the copper reach 40-7E (the blitter). 00-3E always stops it.
+        let limit: u32 = (self.regs[0x02E / 2] & 2u16) != 0u16 ? 0x40u32 : 0x80u32;
+        if reg < limit {
+            self.copper_state = 0u32;
+            return;
+        }
+        self.write(reg, self.copper_second);
+    }
+
+    // ---- bitplanes ----
+
+    fn fetch_plane(self: &mut Self, plane: u32, h: u32) -> void {
+        let index: i64 = i64(plane - 1u32);
+        let word: u32 = self.chip_word(self.pointers[index]);
+        self.pointers[index] += 2u32;
+        let at: u32 = h - self.fetch_start;
+        if at + 8u32 >= self.fetch_span && (at + (self.hires ? 4u32 : 8u32)) >= self.fetch_span {
+            // Last word of the line: BPL1MOD is for odd planes, BPL2MOD for even ones.
+            let modulo: u32 = u32(self.regs[(plane & 1u32) != 0u32 ? 0x108 / 2 : 0x10A / 2]) & 0xFFFEu32;
+            self.pointers[index] += (modulo ^ 0x8000u32) - 0x8000u32;
+        }
+        self.regs[0x110 / 2 + index] = u16(word);
+        if plane == 1u32 {
+            self.load_planes(h);
+        }
+    }
+
+    /// @brief Loading BPL1DAT sends all planes to the shift registers. The first pixel comes
+    /// out three low resolution pixels later, plus the scroll delay in BPLCON1.
+    fn load_planes(self: &mut Self, h: u32) -> void {
+        let control: u32 = u32(self.regs[0x100 / 2]);
+        let hires: bool = (control & 0x8000u32) != 0u32;
+        let count: i64 = i64((control >> 12) & 7u32);
+        let scroll: u32 = u32(self.regs[0x102 / 2]);
+        var plane: i64 = 0;
+        while plane < count && plane < 6 {
+            let word: u32 = u32(self.regs[0x110 / 2 + plane]);
+            if word != 0u32 {
+                let delay: u32 = ((plane & 1) == 0 ? scroll : scroll >> 4) & (hires ? 7u32 : 15u32);
+                var x: i64 = i64((h * 2u32 + 3u32 + delay) * 2u32);
+                let mark: u8 = u8(1u32 << u32(plane));
+                var mask: u32 = 0x8000u32;
+                while mask != 0u32 {
+                    if (word & mask) != 0u32 {
+                        self.ahead[x & 1023] = self.ahead[x & 1023] | mark;
+                        if !hires {
+                            self.ahead[(x + 1) & 1023] = self.ahead[(x + 1) & 1023] | mark;
+                        }
+                    }
+                    x += hires ? 1 : 2;
+                    mask = mask >> 1;
+                }
+            }
+            plane += 1;
+        }
+    }
+
+    // ---- pixels ----
+
+    fn set_color(self: &mut Self, index: i64, value: u32) -> void {
+        self.colors[index] = Custom::rgb(value);
+        // Extra half-brite versions are in the upper half.
+        self.colors[index + 32] = Custom::rgb((value >> 1) & 0x777u32);
+    }
+
+    /// @brief 12-bit colour to 0xFFRRGGBB.
+    pub fn rgb(value: u32) -> u32 {
+        let spread: u32 = ((value & 0xF00u32) << 8) | ((value & 0xF0u32) << 4) | (value & 15u32);
+        return 0xFF000000u32 | (spread * 17u32);
+    }
+
+    // Four high resolution pixels for colour clock `h`.
+    fn draw(self: &mut Self, h: u32) -> void {
+        // The right edge of the picture is drawn in the first clocks of the next line.
+        var row: u32 = self.line;
+        var x: u32 = h * 4u32;
+        let ahead_at: i64 = i64(x);
+        if h < 8u32 {
+            x += 908u32;
+            row = row == 0u32 ? self.lines_in_frame() - 1u32 : row - 1u32;
+        }
+        if h >= 8u32 && h < 54u32 || row < 25u32 {
+            var k: i64 = 0;
+            while k < 4 {
+                self.ahead[ahead_at + k] = 0u8;
+                k += 1;
+            }
+            self.held = self.colors[0];
+            return;
+        }
+        let control: u32 = u32(self.regs[0x100 / 2]);
+        let left: u32 = u32(self.regs[0x08E / 2] & 255u16) * 2u32;
+        let right: u32 = (u32(self.regs[0x090 / 2] & 255u16) + 256u32) * 2u32;
+        let out: i64 = i64(row - 25u32) * 720;
+        // Alpha FE marks low resolution pixels, for filters that work on whole pixels.
+        let mark: u32 = (control & 0x8000u32) != 0u32 ? 0xFFFFFFFFu32 : 0xFEFFFFFFu32;
+        var k: u32 = 0u32;
+        while k < 4u32 {
+            // Pixels past the end of the line were stored past it too.
+            let at: i64 = i64(x + k);
+            let planes: u32 = u32(self.ahead[at & 1023]);
+            self.ahead[at & 1023] = 0u8;
+            var color: u32 = self.colors[0];
+            if self.in_lines && x + k >= left && x + k < right {
+                color = self.pixel_color(planes, control, (k & 1u32) == 0u32);
+            } else {
+                self.held = color;
+            }
+            let column: i64 = at - 218;
+            if column >= 0 && column < 720 {
+                unsafe {
+                    self.picture[out + column] = color & mark;
+                }
+            }
+            k += 1u32;
+        }
+    }
+
+    fn pixel_color(self: &mut Self, planes: u32, control: u32, first: bool) -> u32 {
+        if (control & 0x0C00u32) == 0u32 {
+            // Six planes without HAM or dual playfield is extra half-brite.
+            return self.colors[i64(planes & 63u32)];
+        }
+        if (control & 0x0400u32) != 0u32 {
+            let one: u32 = (planes & 1u32) | ((planes >> 1) & 2u32) | ((planes >> 2) & 4u32);
+            let two: u32 = ((planes >> 1) & 1u32) | ((planes >> 2) & 2u32) | ((planes >> 3) & 4u32);
+            let second_in_front: bool = (self.regs[0x104 / 2] & 0x40u16) != 0u16;
+            if two != 0u32 && (second_in_front || one == 0u32) {
+                return self.colors[i64(two + 8u32)];
+            }
+            return self.colors[i64(one)];
+        }
+        // Hold-and-modify: change one component of the pixel to the left.
+        if first {
+            let part: u32 = (planes & 15u32) * 17u32;
+            switch planes >> 4 {
+                case 0u32: { self.held = self.colors[i64(planes)]; }
+                case 1u32: { self.held = (self.held & 0xFFFFFF00u32) | part; }
+                case 2u32: { self.held = (self.held & 0xFF00FFFFu32) | (part << 16); }
+                default: { self.held = (self.held & 0xFFFF00FFu32) | (part << 8); }
+            }
+        }
+        return self.held;
     }
 
     // ---- DMA slots ----
 
     fn update_fetch(self: &mut Self) -> void {
         self.planes = 0u32;
-        // DMACON: DMAEN and BPLEN
-        if (self.regs[0x096 / 2] & 0x0300u16) != 0x0300u16 {
-            return;
-        }
         let top: u32 = u32(self.regs[0x08E / 2]) >> 8;
         // DIWSTOP has no bit for V8, which is the inverse of V7.
         let stop: u32 = u32(self.regs[0x090 / 2]) >> 8;
         let bottom: u32 = stop | ((~stop & 0x80u32) << 1);
-        if self.line < top || self.line >= bottom {
+        self.in_lines = self.line >= top && self.line < bottom;
+        // DMACON: DMAEN and BPLEN
+        if !self.in_lines || (self.regs[0x096 / 2] & 0x0300u16) != 0x0300u16 {
             return;
         }
         let start: u32 = u32(self.regs[0x092 / 2]) & 0xFCu32;
@@ -139,21 +417,31 @@ impl Custom {
         }
     }
 
+    /// @brief Bitplane (1-6) fetched in colour clock `h` of the current line, or 0.
+    fn plane_slot(self: &Self, h: u32) -> u32 {
+        if self.planes == 0u32 || h < self.fetch_start || h >= self.fetch_start + self.fetch_span {
+            return 0u32;
+        }
+        let at: u32 = h - self.fetch_start;
+        // One hex digit per slot from the lowest digit up; 0 is always free.
+        // Low resolution: - 4 6 2 - 3 5 1; high resolution: 4 2 3 1.
+        let plane: u32 = self.hires ? (0x1324u32 >> ((at & 3u32) * 4u32)) & 15u32
+                                    : (0x15302640u32 >> ((at & 7u32) * 4u32)) & 15u32;
+        return plane <= self.planes ? plane : 0u32;
+    }
+
     /// @brief True if DMA uses colour clock `h` (0-226) of the current line.
     pub fn slot_taken(self: &Self, h: u32) -> bool {
         // Memory refresh always runs, in four fixed slots.
         if h == 1u32 || h == 3u32 || h == 5u32 || h == 0xE2u32 {
             return true;
         }
-        if self.planes == 0u32 || h < self.fetch_start || h >= self.fetch_start + self.fetch_span {
-            return false;
+        if self.plane_slot(h) != 0u32 {
+            return true;
         }
-        let at: u32 = h - self.fetch_start;
-        // The plane fetched in each slot, one hex digit per slot from the lowest digit up.
-        // 0 is always free. Low resolution: - 4 6 2 - 3 5 1; high resolution: 4 2 3 1.
-        let plane: u32 = self.hires ? (0x1324u32 >> ((at & 3u32) * 4u32)) & 15u32
-                                    : (0x15302640u32 >> ((at & 7u32) * 4u32)) & 15u32;
-        return plane != 0u32 && plane <= self.planes;
+        // The copper has priority over the CPU on even clocks while it fetches.
+        return (h & 1u32) == 0u32 && (self.copper_state == 1u32 || self.copper_state == 2u32)
+            && self.copper_enabled();
     }
 
     // ---- registers ----
@@ -207,8 +495,23 @@ impl Custom {
                 self.intreq = self.set_clear(self.intreq, value);
                 self.update_ipl();
             }
+            case 0x088u32: { self.copper_jump(0x080); } // COPJMP1
+            case 0x08Au32: { self.copper_jump(0x084); } // COPJMP2
+            case 0x110u32: { // BPL1DAT
+                self.regs[index] = u16(value);
+                self.load_planes(self.h);
+            }
             default: {
                 self.regs[index] = u16(value);
+                if reg >= 0x180u32 && reg < 0x1C0u32 {
+                    self.set_color(index - 0xC0, value & 0xFFFu32);
+                }
+                if reg >= 0x0E0u32 && reg < 0x0F8u32 {
+                    let plane: i64 = i64((reg - 0x0E0u32) >> 2);
+                    let old: u32 = self.pointers[plane];
+                    self.pointers[plane] = (reg & 2u32) == 0u32 ? (value << 16) | (old & 0xFFFFu32)
+                                                               : (old & 0xFFFF0000u32) | (value & 0xFFFEu32);
+                }
                 if reg == 0x100u32 || (reg >= 0x08Eu32 && reg <= 0x094u32) {
                     self.update_fetch();
                 }

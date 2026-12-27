@@ -3,5 +3,7 @@
 /build-*/
 /subprojects/*/
 /roms/
+/adfs/
 /mlang_commands.json
 *.rom
+*.adf

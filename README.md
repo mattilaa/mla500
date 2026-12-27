@@ -6,9 +6,13 @@ For macOS on Apple Silicon. Implemented so far:
 - complete 68000 interpreter with cycle and bus timing
 - A500 memory map with chip RAM, optional slow RAM and Kickstart ROM
 - both CIAs: timers, event counters and interrupts
-- interrupt controller, PAL raster beam, and CPU waits for refresh and bitplane DMA
+- interrupt controller, PAL raster beam, and CPU waits for DMA
+- copper and bitplane display: low and high resolution, interlace, HAM, half-brite and
+  dual playfield
+- a window locked to the display's refresh, with a tube TV filter
 
-There is no display, sound, disk or input yet, so it cannot run Amiga software.
+There are no sprites, blitter, sound, disk or input yet. Kickstart 1.3 starts, but its
+"insert disk" picture stays invisible until the blitter that draws it is emulated.
 
 ## Build
 
@@ -21,18 +25,41 @@ cmake --build build --parallel
 ```
 
 The first build downloads [mlang](https://github.com/mattilaa/mlang) v0.4.8 into
-`subprojects/mlang` and compiles it. An `mlang` already on your `PATH` is not used. It
-also downloads 52 MB of CPU test vectors; turn that off with `-DMLA500_CPU_VECTORS=OFF`.
+`subprojects/mlang` and compiles it. An `mlang` already on your `PATH` is not used. The
+same goes for [SDL](https://github.com/libsdl-org/SDL) 3.4.22. It also downloads 52 MB of CPU test vectors; turn that off with `-DMLA500_CPU_VECTORS=OFF`.
 
 ## Run
 
 ```sh
-build/mla500 --rom kick.rom --trace 200
+build/mla500 --demo                 # built-in scrolling picture, no ROM needed
+build/mla500 --rom roms/kick.rom
+build/mla500 --help                 # all options
 ```
 
-This resets the machine and prints the CPU state before each instruction. `--slow-ram`
-adds 512 KB at `C00000`. Kickstart is copyrighted and not included: supply your own
-256 KB or 512 KB image.
+Kickstart is copyrighted and not included: supply your own 256 KB or 512 KB image. Git
+ignores `roms/`. In the window, Cmd-F toggles full screen and Cmd-T changes the filter.
+
+### Motion
+
+- `--sync display` (default) shows every Amiga frame for the same number of refreshes, so
+  scrolling is perfectly even. On a 60 or 120 Hz display PAL software runs at 60 frames a
+  second, 20% faster than on a real machine.
+- `--sync pal` keeps the original speed and blends neighbouring frames instead.
+
+`--stats` prints the measured rates.
+
+### Filters
+
+`--filter` selects `crt` (a tube TV), `smooth` (staircases become diagonals), `sharp` (even
+pixels at any size) or `raw`. The tube is adjusted with `--scanlines`, `--curvature`,
+`--mask`, `--glow`, `--softness` and `--vignette`, each from 0 to 100, and `--brightness`
+works with every filter:
+
+```sh
+build/mla500 --demo --scanlines 90 --mask 50 --curvature 0
+```
+
+`--screenshot FILE` writes a PNG of a frame without opening a window.
 
 ## Test
 
@@ -52,6 +79,8 @@ builds and tests every pull request and `main`.
 
 - `src/amiga/`: bus, memory map and master clock; CIAs; custom chips
 - `src/m68k/`: 68000 state and exceptions, addressing modes, arithmetic, decoding
+- `src/video/`: window, Metal filter shader and frame pacing
+- `src/demo.mla`: the built-in demo
 - `tests/`: unit tests, vector runner and benchmark
 - `subprojects/`: downloaded dependencies (not committed)
 

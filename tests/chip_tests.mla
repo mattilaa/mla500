@@ -162,6 +162,16 @@ fn test_event_counter_latch_and_alarm() -> void {
     same(1u32, c.read(10));
 }
 
+#[test]
+fn test_selected_drive_is_empty() -> void {
+    var b: Bus = machine();
+    b.write8(0xBFD300u32, 0xFFu32, 5u32);
+    b.write8(0xBFD100u32, 0xFFu32, 5u32);
+    same(0x14u32, b.read8(0xBFE001u32, 5u32) & 0x14u32);
+    b.write8(0xBFD100u32, 0xF7u32, 5u32);
+    same(0u32, b.read8(0xBFE001u32, 5u32) & 0x14u32);
+}
+
 // ---- interrupts ----
 
 #[test]

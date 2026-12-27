@@ -5,8 +5,8 @@
 /// one allocation, and a bank is either an offset into it or a device.
 ///
 /// `cycles` counts CPU clocks (7.09 MHz) and is the master clock. Every access and idle
-/// period moves it through `advance`, which runs the raster lines and CIA timers that fall
-/// due. Accesses to the chip bus (chip and slow RAM, custom registers) wait for a slot that
+/// period moves it through `advance`, which runs the custom chips and any CIA timers that
+/// fall due. Accesses to the chip bus (chip and slow RAM, custom registers) wait for a slot that
 /// DMA does not use, and CIA accesses are synchronized to the E clock.
 ///
 /// An optional log records each bus cycle for the 68000 vector tests.
@@ -27,8 +27,8 @@ pub struct Bus {
     var cycles: i64;
     // When `advance` next has to run the chips.
     var next_event: i64;
-    // Start of the current raster line, and E clock ticks already given to the CIAs.
-    var line_start: i64;
+    // CPU cycles already run by the custom chips, and E clock ticks by the CIAs.
+    var chip_cycles: i64;
     var cia_ticks: i64;
     var overlay: bool;
     var slow_ram: bool;
@@ -52,7 +52,7 @@ impl Bus {
         var b: Bus {};
         b.mem = alloc_bytes(0x180000);
         b.slow_ram = slow_ram;
-        b.custom.power_on();
+        b.custom.power_on(b.mem);
         b.cia_a.reset();
         b.cia_b.reset();
         b.map_all();
@@ -65,7 +65,6 @@ impl Bus {
         var b: Bus {};
         b.mem = alloc_bytes(0x1000000);
         b.flat = true;
-        b.next_event = 0x7FFFFFFFFFFFFFFF;
         b.map_all();
         return b;
     }
@@ -129,23 +128,25 @@ impl Bus {
 
     fn advance(self: &mut Self, count: i64) -> void {
         self.cycles += count;
-        unlikely if self.cycles >= self.next_event {
-            self.run_events();
+        if self.flat {
+            return;
         }
-    }
-
-    // A raster line takes 227 colour clocks, or 454 CPU cycles.
-    fn run_events(self: &mut Self) -> void {
-        while self.cycles - self.line_start >= 454 {
-            self.line_start += 454;
-            let new_frame: bool = self.custom.next_line();
-            self.cia_b.tod_pulse();
-            if new_frame {
-                self.cia_a.tod_pulse();
+        while self.chip_cycles + 2 <= self.cycles {
+            self.chip_cycles += 2;
+            let ended: u32 = self.custom.tick();
+            unlikely if ended != 0u32 {
+                self.sync_cias();
+                self.cia_b.tod_pulse();
+                if ended == 2u32 {
+                    self.cia_a.tod_pulse();
+                }
+                self.next_event = 0;
             }
         }
-        self.sync_cias();
-        self.schedule();
+        unlikely if self.cycles >= self.next_event {
+            self.sync_cias();
+            self.schedule();
+        }
     }
 
     /// @brief Bring the CIA timers and their interrupt lines up to date.
@@ -161,14 +162,12 @@ impl Bus {
     fn schedule(self: &mut Self) -> void {
         let a: u32 = self.cia_a.ticks_to_underflow();
         let b: u32 = self.cia_b.ticks_to_underflow();
-        let timer: i64 = (self.cia_ticks + i64(a < b ? a : b)) * 10;
-        let line: i64 = self.line_start + 454;
-        self.next_event = timer < line ? timer : line;
+        self.next_event = (self.cia_ticks + i64(a < b ? a : b)) * 10;
     }
 
     /// @brief Horizontal beam position in colour clocks (0-226).
     pub fn beam_h(self: &Self) -> u32 {
-        return u32((self.cycles - self.line_start) / 2);
+        return self.custom.h;
     }
 
     /// @brief Interrupt level on the CPU's IPL pins.
@@ -294,7 +293,12 @@ impl Bus {
             return 255u32;
         }
         self.sync_cias();
-        let value: u32 = high ? self.cia_b.read(reg) : self.cia_a.read(reg);
+        var value: u32 = high ? self.cia_b.read(reg) : self.cia_a.read(reg);
+        if !high && reg == 0 && (self.cia_b.port(1) & 8u32) == 0u32 {
+            // DF0 is selected: an empty drive with its head on track 0 pulls the disk change
+            // and track 0 inputs low. Left high, they would mean that a disk is inserted.
+            value = value & ~0x14u32;
+        }
         // Reading ICR releases the interrupt line.
         self.custom.set_cia_lines(self.cia_a.irq(), self.cia_b.irq());
         return value;

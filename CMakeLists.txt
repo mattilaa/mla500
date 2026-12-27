@@ -24,15 +24,19 @@ set(MLA500_MLANG "${CMAKE_COMMAND}" -E env "MLANG_MODULE_PATH=${MLA500_SRC}"
     "${MLANG_EXECUTABLE}" -Wno-unwrap)
 set(MLA500_DATABASES)
 
-# mla500_program(<name> <entry.mla>) builds ${CMAKE_BINARY_DIR}/<name>.
+# For programs that open a window.
+set(MLA500_SDL_FLAGS -L "${SDL_LIBRARY_DIR}" -l SDL3
+    "-Wl,-rpath,${SDL_LIBRARY_DIR}")
+
+# mla500_program(<name> <entry.mla> [flags...]) builds ${CMAKE_BINARY_DIR}/<name>.
 function(mla500_program name entry)
     set(output "${CMAKE_BINARY_DIR}/${name}")
     set(workdir "${CMAKE_BINARY_DIR}/compile/${name}")
     file(MAKE_DIRECTORY "${workdir}")
     add_custom_command(
         OUTPUT "${output}" "${workdir}/mlang_commands.json"
-        COMMAND ${MLA500_MLANG} -O2 -o "${output}" "${entry}"
-        DEPENDS mlang "${MLANG_EXECUTABLE}" "${entry}" ${MLA500_SOURCES}
+        COMMAND ${MLA500_MLANG} -O2 ${ARGN} -o "${output}" "${entry}"
+        DEPENDS mlang sdl "${MLANG_EXECUTABLE}" "${entry}" ${MLA500_SOURCES}
         WORKING_DIRECTORY "${workdir}"
         COMMENT "Compiling ${name}"
         VERBATIM)
@@ -42,7 +46,7 @@ function(mla500_program name entry)
     set(MLA500_TARGETS ${MLA500_TARGETS} build-${name} PARENT_SCOPE)
 endfunction()
 
-mla500_program(mla500 "${MLA500_SRC}/main.mla")
+mla500_program(mla500 "${MLA500_SRC}/main.mla" ${MLA500_SDL_FLAGS})
 
 enable_testing()
 add_subdirectory(tests)

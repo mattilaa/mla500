@@ -1,0 +1,103 @@
+/// \file pacing.mla
+/// \brief Decides how many Amiga frames to run for each display refresh.
+///
+/// Locked: every Amiga frame is shown for the same number of refreshes, so motion is
+/// perfectly even. A PAL machine then runs at the display's pace: 60 frames a second instead
+/// of 49.92 on a 60 or 120 Hz display. Unlocked: the machine keeps its original speed, and
+/// refreshes that span two Amiga frames show a mix of both.
+
+pub struct Pacer {
+    // Refreshes per second.
+    var refresh: f64;
+    var locked: bool;
+    // Refreshes per Amiga frame when locked, and how many of them are left.
+    var repeats: i64;
+    var left: i64;
+    // Unlocked: how long the newest frame has been on, in Amiga frames.
+    var phase: f64;
+    var skipped: bool;
+    // Measured refresh rate.
+    var last_ns: i64;
+    var total_ns: i64;
+    var samples: i64;
+};
+
+impl Pacer {
+    /// @brief PAL frame rate: 313 lines of 454 cycles at 7.09379 MHz.
+    pub fn pal_rate() -> f64 {
+        return 7093790.0 / (313.0 * 454.0);
+    }
+
+    pub fn new(refresh: f64, lock: bool) -> Pacer {
+        var p: Pacer {};
+        p.set_refresh(refresh, lock);
+        return p;
+    }
+
+    /// @brief Lock if whole refreshes can give 48 to 66 frames a second.
+    fn set_refresh(self: &mut Self, refresh: f64, lock: bool) -> void {
+        self.refresh = refresh > 1.0 ? refresh : 60.0;
+        self.repeats = 1;
+        while self.refresh / f64(self.repeats) > 66.0 {
+            self.repeats += 1;
+        }
+        self.locked = lock && self.refresh / f64(self.repeats) > 47.5;
+        self.left = 0;
+    }
+
+    /// @brief Amiga frames per second.
+    pub fn frame_rate(self: &Self) -> f64 {
+        return self.locked ? self.refresh / f64(self.repeats) : Pacer::pal_rate();
+    }
+
+    /// @brief Amiga frames to run before the next refresh.
+    pub fn next(self: &mut Self) -> i64 {
+        if self.locked {
+            if self.left > 0 {
+                self.left -= 1;
+                return 0;
+            }
+            self.left = self.repeats - 1;
+            return 1;
+        }
+        self.phase += Pacer::pal_rate() / self.refresh;
+        let count: i64 = i64(self.phase);
+        self.phase -= f64(count);
+        self.skipped = count > 1;
+        return count;
+    }
+
+    /// @brief Share of the newest frame in this refresh; the rest is the one before it.
+    pub fn weight(self: &Self) -> f64 {
+        let span: f64 = Pacer::pal_rate() / self.refresh;
+        if self.locked || self.skipped || self.phase >= span {
+            return 1.0;
+        }
+        return self.phase / span;
+    }
+
+    /// @brief Follow the real refresh rate, given the time after each one. The reported rate
+    /// can be wrong, for example in low power mode. Pass 0 after a pause.
+    pub fn measure(self: &mut Self, now_ns: i64, lock: bool) -> void {
+        let elapsed: i64 = now_ns - self.last_ns;
+        let paused: bool = self.last_ns == 0 || now_ns == 0 || elapsed > 250000000;
+        self.last_ns = now_ns;
+        if paused {
+            self.total_ns = 0;
+            self.samples = 0;
+            return;
+        }
+        self.total_ns += elapsed;
+        self.samples += 1;
+        if self.samples < 120 {
+            return;
+        }
+        let rate: f64 = 120.0 * 1000000000.0 / f64(self.total_ns);
+        self.total_ns = 0;
+        self.samples = 0;
+        let ratio: f64 = rate / self.refresh;
+        if ratio < 0.92 || ratio > 1.08 {
+            self.set_refresh(rate, lock);
+        }
+    }
+}
