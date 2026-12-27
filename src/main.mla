@@ -6,6 +6,7 @@ mod std::strbuf;
 mod amiga::sys;
 mod amiga::bus;
 mod amiga::custom;
+mod amiga::floppy;
 mod demo;
 mod video::pacing;
 mod video::shader;
@@ -20,6 +21,7 @@ use std::strbuf::eq;
 use std::strbuf::byte_at;
 use amiga::sys::*;
 use amiga::bus::*;
+use amiga::floppy::*;
 use demo::*;
 use video::pacing::*;
 use video::screen::*;
@@ -182,6 +184,7 @@ fn main(argc: i32, args: list<str8>) -> i32 {
     static_assert!(macos!() && aarch64!());
     var ap: ArgParser = ArgParser::new("mla500", "Amiga 500 emulator. In the window, Cmd-F toggles full screen and Cmd-T changes the filter.");
     ap.option("rom", "", "Kickstart ROM image, 256 KB or 512 KB", "");
+    ap.option("df0", "", "Disk in the floppy drive, an 880 KB ADF image", "");
     ap.flag("demo", "", "Run the built-in scrolling demo instead of a ROM");
     ap.flag("slow-ram", "", "Fit 512 KB of slow RAM at C00000");
     ap.option("sync", "", "display: one Amiga frame per 60 Hz refresh, 20% faster than PAL; pal: original speed, blended", "display");
@@ -254,6 +257,14 @@ fn main(argc: i32, args: list<str8>) -> i32 {
         let problem: str8 = bus.load_rom(rom);
         if len(problem) > 0 {
             eprintln!("error: {}: {}", rom, problem);
+            return 1;
+        }
+    }
+    let disk: str8 = r.get("df0");
+    if len(disk) > 0 {
+        let problem: str8 = bus.custom.disk.insert(disk);
+        if len(problem) > 0 {
+            eprintln!("error: {}: {}", disk, problem);
             return 1;
         }
     }

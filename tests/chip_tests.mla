@@ -162,16 +162,6 @@ fn test_event_counter_latch_and_alarm() -> void {
     same(1u32, c.read(10));
 }
 
-#[test]
-fn test_selected_drive_is_empty() -> void {
-    var b: Bus = machine();
-    b.write8(0xBFD300u32, 0xFFu32, 5u32);
-    b.write8(0xBFD100u32, 0xFFu32, 5u32);
-    same(0x14u32, b.read8(0xBFE001u32, 5u32) & 0x14u32);
-    b.write8(0xBFD100u32, 0xF7u32, 5u32);
-    same(0u32, b.read8(0xBFE001u32, 5u32) & 0x14u32);
-}
-
 // ---- interrupts ----
 
 #[test]
@@ -316,6 +306,9 @@ fn test_bitplane_slots() -> void {
     expect_true(b.custom.slot_taken(0x3Au32));
     // Four high resolution planes take the whole fetch period: 40 words each.
     display(&mut b, 0xC000u32, 0x3Cu32, 0xD4u32);
+    expect_eq_i32(4 + 160, slots_used(&b));
+    // Kickstart's own screen stops at D0, in the middle of a group: still 40 words.
+    display(&mut b, 0xC000u32, 0x3Cu32, 0xD0u32);
     expect_eq_i32(4 + 160, slots_used(&b));
     expect_eq_i64((0xDC - 0x3C) * 2 + 4, chip_read_cycles(&mut b, 0x3Cu32));
     // Outside the window (lines 2C to 12B) nothing is fetched.

@@ -1,0 +1,326 @@
+/// \file floppy.mla
+/// \brief Floppy drive DF0 and Paula's disk controller, reading ADF images.
+///
+/// The disk turns at 300 rpm: four bytes of MFM data pass the head in every raster line and
+/// a track is 12500 bytes. Tracks are encoded from the image when the head reaches them, so
+/// software sees the same bit stream as from a real AmigaDOS disk. Disks are write
+/// protected: disk writes take their time but change nothing.
+
+mod amiga::sys;
+use amiga::sys::*;
+
+pub struct Floppy {
+    var image: ptr<u8>;
+    var inserted: bool;
+    // Set when a disk is removed or inserted, until the head steps with a disk in.
+    var changed: bool;
+
+    // Drive control lines, as last written to CIA-B port B (active low).
+    var lines: u32;
+    var motor: bool;
+    // Raster lines since the motor started. The drive is ready after about 0.4 seconds.
+    var spinning: u32;
+    var cylinder: u32;
+
+    // MFM words of the track under the head, and which one that is.
+    // A buffer of its own: mlang takes minutes to compile structures with large arrays.
+    var track: ptr<u16>;
+    var track_number: u32;
+    // Byte position under the head. The word being read is complete at every second one.
+    var position: u32;
+    var index_pulse: bool;
+
+    // Controller
+    var pointer: u32;
+    var length: u32;
+    var length_armed: bool;
+    var dma: bool;
+    var writing: bool;
+    var synced: bool;
+    var queue: fixedarray<u16, 4>;
+    var queued: u32;
+    var data: u32;
+    var byte_ready: bool;
+    var sync_match: bool;
+    // The motor or the controller is on, so `run` has to be called.
+    var active: bool;
+};
+
+impl Floppy {
+    pub fn power_on(self: &mut Self) -> void {
+        unsafe {
+            self.track = ptr_from_address<u16>(ptr_address(alloc_bytes(12500)));
+        }
+        self.track_number = 0xFFFFu32;
+        self.lines = 255u32;
+        self.changed = true;
+    }
+
+    /// @brief RESET line: stops the controller. The drive keeps its state.
+    pub fn reset(self: &mut Self) -> void {
+        self.dma = false;
+        self.length_armed = false;
+        self.queued = 0u32;
+        self.active = self.motor;
+    }
+
+    /// @brief Insert an 880 KB ADF image. Returns an error message or "".
+    pub fn insert(self: &mut Self, path: str8) -> str8 {
+        let buffer: ptr<u8> = alloc_bytes(901121);
+        let size: i64 = read_file(path, buffer, 901121);
+        if size < 0 {
+            return "cannot open the file";
+        }
+        if size != 901120 {
+            return "not an 880 KB ADF disk image";
+        }
+        self.image = buffer;
+        self.inserted = true;
+        self.changed = true;
+        self.track_number = 0xFFFFu32;
+        return "";
+    }
+
+    // ---- drive ----
+
+    fn selected(self: &Self) -> bool {
+        return (self.lines & 8u32) == 0u32;
+    }
+
+    /// @brief CIA-B port B: motor 7, select DF3-DF0 6-3, side 2, direction 1, step 0.
+    pub fn control(self: &mut Self, value: u32) -> void {
+        let before: u32 = self.lines;
+        self.lines = value;
+        if !self.selected() {
+            return;
+        }
+        // The drive takes over the motor line at the moment it is selected.
+        if (before & 8u32) != 0u32 {
+            let motor: bool = (value & 0x80u32) == 0u32;
+            if motor && !self.motor {
+                self.spinning = 0u32;
+            }
+            self.motor = motor;
+            self.active = self.motor || self.dma;
+        }
+        // The head moves when the step line goes high.
+        if (before & 1u32) == 0u32 && (value & 1u32) != 0u32 {
+            if (value & 2u32) == 0u32 {
+                self.cylinder += self.cylinder < 81u32 ? 1u32 : 0u32;
+            } else {
+                self.cylinder -= self.cylinder > 0u32 ? 1u32 : 0u32;
+            }
+            if self.inserted {
+                self.changed = false;
+            }
+        }
+    }
+
+    /// @brief CIA-A port A bits that the drive pulls low: ready 5, track 0 4, write
+    /// protected 3, disk changed 2.
+    pub fn pulled_low(self: &Self) -> u32 {
+        if !self.selected() {
+            return 0u32;
+        }
+        return (self.motor && self.inserted && self.spinning > 6000u32 ? 0x20u32 : 0u32)
+            | (self.cylinder == 0u32 ? 0x10u32 : 0u32)
+            | (self.inserted ? 0x08u32 : 0u32)
+            | (self.changed ? 0x04u32 : 0u32);
+    }
+
+    // ---- MFM ----
+
+    pub fn word_at(self: &Self, at: i64) -> u32 {
+        unsafe {
+            return u32(self.track[at]);
+        }
+    }
+
+    fn set_word(self: &mut Self, at: i64, value: u32) -> void {
+        unsafe {
+            self.track[at] = u16(value);
+        }
+    }
+
+    // Add the clock bits: a one between two zero data bits. Data is in the odd positions.
+    fn put(self: &mut Self, at: i64, bits: u32) -> void {
+        let data: u32 = bits & 0x5555u32;
+        let before: u32 = at > 0 ? self.word_at(at - 1) & 1u32 : 0u32;
+        let clock: u32 = ~((data << 1) | (data >> 1) | (before << 15)) & 0xAAAAu32;
+        self.set_word(at, data | clock);
+    }
+
+    // A long as four words: the odd bits, then the even ones. Returns its checksum.
+    fn put_long(self: &mut Self, at: i64, value: u32) -> u32 {
+        self.put(at, value >> 17);
+        self.put(at + 1, value >> 1);
+        self.put(at + 2, value >> 16);
+        self.put(at + 3, value);
+        return ((value >> 1) ^ value) & 0x55555555u32;
+    }
+
+    fn encode_sector(self: &mut Self, start: i64, number: u32, sector: u32) -> void {
+        var at: i64 = start;
+        self.put(at, 0u32);
+        self.put(at + 1, 0u32);
+        // The sync mark: an A1 byte with one clock bit missing.
+        self.set_word(at + 2, 0x4489u32);
+        self.set_word(at + 3, 0x4489u32);
+        at += 4;
+        let info: u32 = 0xFF000000u32 | (number << 16) | (sector << 8) | (11u32 - sector);
+        let header: u32 = self.put_long(at, info);
+        at += 4;
+        var k: i64 = 0;
+        // The label is unused: 16 zero bytes.
+        while k < 16 {
+            self.put(at + k, 0u32);
+            k += 1;
+        }
+        at += 16;
+        self.put_long(at, header);
+        at += 4;
+        // The data checksum comes before the data.
+        let from: i64 = i64(number * 11u32 + sector) * 512;
+        var sum: u32 = 0u32;
+        k = 0;
+        while k < 256 {
+            var word: u32 = 0u32;
+            unsafe {
+                word = (u32(self.image[from + k * 2]) << 8) | u32(self.image[from + k * 2 + 1]);
+            }
+            self.put(at + 4 + k, word >> 1);
+            // The clock bits of the second half depend on the end of the first: see below.
+            self.set_word(at + 4 + 256 + k, word & 0xFFFFu32);
+            let part: u32 = ((word >> 1) ^ word) & 0x5555u32;
+            sum = sum ^ ((k & 1) == 0 ? part << 16 : part);
+            k += 1;
+        }
+        self.put_long(at, sum);
+        // Now that the checksum is there, redo the clock bit next to it.
+        self.put(at + 4, self.word_at(at + 4));
+        k = 0;
+        while k < 256 {
+            self.put(at + 4 + 256 + k, self.word_at(at + 4 + 256 + k));
+            k += 1;
+        }
+    }
+
+    pub fn encode_track(self: &mut Self, number: u32) -> void {
+        self.track_number = number;
+        var k: i64 = 0;
+        while k < 6250 {
+            self.set_word(k, 0xAAAAu32);
+            k += 1;
+        }
+        if number >= 160u32 {
+            return;
+        }
+        var sector: u32 = 0u32;
+        while sector < 11u32 {
+            self.encode_sector(i64(sector) * 544, number, sector);
+            sector += 1u32;
+        }
+        // The gap follows the last data bit.
+        self.put(11 * 544, 0u32);
+    }
+
+    // The word that ends at the current position. Without a turning disk there are no bits.
+    fn word_under_head(self: &mut Self) -> u32 {
+        if !self.selected() || !self.motor || !self.inserted {
+            return 0u32;
+        }
+        let number: u32 = self.cylinder * 2u32 + ((self.lines & 4u32) == 0u32 ? 1u32 : 0u32);
+        if number != self.track_number {
+            self.encode_track(number);
+        }
+        return self.word_at(i64(self.position >> 1));
+    }
+
+    // ---- controller ----
+
+    /// @brief DSKLEN: writing it twice with bit 15 set starts DMA, clearing the bit stops it.
+    pub fn set_length(self: &mut Self, value: u32, word_sync: bool) -> void {
+        if (value & 0x8000u32) == 0u32 {
+            self.dma = false;
+            self.length_armed = false;
+            self.queued = 0u32;
+        } else if !self.length_armed {
+            self.length_armed = true;
+        } else {
+            self.dma = (value & 0x3FFFu32) != 0u32;
+            self.length = value & 0x3FFFu32;
+            self.writing = (value & 0x4000u32) != 0u32;
+            self.synced = !word_sync || self.writing;
+            self.queued = 0u32;
+            self.length_armed = false;
+        }
+        self.active = self.motor || self.dma;
+    }
+
+    /// @brief DSKBYTR: the latest byte, with a flag that is cleared by reading.
+    pub fn read_byte(self: &mut Self, dma_enabled: bool) -> u32 {
+        let value: u32 = self.data | (self.byte_ready ? 0x8000u32 : 0u32)
+            | (self.dma && dma_enabled ? 0x4000u32 : 0u32) | (self.writing ? 0x2000u32 : 0u32)
+            | (self.sync_match ? 0x1000u32 : 0u32);
+        self.byte_ready = false;
+        return value;
+    }
+
+    /// @brief Colour clocks in which a byte is complete.
+    pub fn byte_at(h: u32) -> bool {
+        return h == 0u32 || h == 57u32 || h == 113u32 || h == 170u32;
+    }
+
+    /// @brief Move on by a byte. Returns true if a word equal to `sync` is complete.
+    pub fn next_byte(self: &mut Self, sync: u32) -> bool {
+        let word: u32 = self.word_under_head();
+        let second: bool = (self.position & 1u32) != 0u32;
+        self.data = second ? word & 255u32 : word >> 8;
+        self.byte_ready = true;
+        self.sync_match = second && word == sync;
+        self.position += 1u32;
+        if self.position >= 12500u32 {
+            self.position = 0u32;
+            self.index_pulse = self.selected() && self.motor;
+        }
+        if second && self.dma {
+            // The sync word that starts a transfer is not part of it.
+            if self.synced && self.queued < 4u32 {
+                self.queue[i64(self.queued)] = u16(word);
+                self.queued += 1u32;
+            }
+            self.synced = self.synced || self.sync_match;
+        }
+        return self.sync_match;
+    }
+
+    /// @brief Three slots near the start of a line are for the disk.
+    pub fn wants_slot(self: &Self, h: u32) -> bool {
+        return self.queued > 0u32 && (h == 7u32 || h == 9u32 || h == 11u32);
+    }
+
+    /// @brief Transfer a word. Returns true if it was the last one.
+    pub fn transfer(self: &mut Self, chip: ptr<u8>) -> bool {
+        let at: i64 = i64(self.pointer & 0x7FFFEu32);
+        let word: u32 = u32(self.queue[0]);
+        self.queue[0] = self.queue[1];
+        self.queue[1] = self.queue[2];
+        self.queue[2] = self.queue[3];
+        self.queued -= 1u32;
+        if !self.writing {
+            unsafe {
+                chip[at] = u8(word >> 8);
+                chip[at + 1] = u8(word & 255u32);
+            }
+        }
+        self.pointer += 2u32;
+        self.length -= 1u32;
+        if self.length > 0u32 {
+            return false;
+        }
+        self.dma = false;
+        self.queued = 0u32;
+        self.active = self.motor;
+        return true;
+    }
+}

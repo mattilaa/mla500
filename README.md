@@ -10,9 +10,10 @@ For macOS on Apple Silicon. Implemented so far:
 - copper and bitplane display: low and high resolution, interlace, HAM, half-brite and
   dual playfield
 - blitter: copies, logic, shifts, fills and lines, sharing the bus with the CPU
+- floppy drive DF0, reading 880 KB ADF images (write protected)
 - a window locked to the display's refresh, with a tube TV filter
 
-There are no sprites, sound, disk or input yet. Kickstart 1.3 starts and asks for a disk.
+There are no sprites, sound or input yet. Kickstart 1.3 boots AmigaDOS disks.
 
 ## Build
 
@@ -32,12 +33,12 @@ same goes for [SDL](https://github.com/libsdl-org/SDL) 3.4.22. It also downloads
 
 ```sh
 build/mla500 --demo                 # built-in scrolling picture, no ROM needed
-build/mla500 --rom roms/kick.rom
+build/mla500 --rom roms/kick.rom --df0 adfs/disk.adf
 build/mla500 --help                 # all options
 ```
 
 Kickstart is copyrighted and not included: supply your own 256 KB or 512 KB image. Git
-ignores `roms/`. In the window, Cmd-F toggles full screen and Cmd-T changes the filter.
+ignores `roms/` and `adfs/`. In the window, Cmd-F toggles full screen and Cmd-T changes the filter.
 
 ### Motion
 
@@ -77,7 +78,8 @@ builds and tests every pull request and `main`.
 
 ## Layout
 
-- `src/amiga/`: bus, memory map and master clock; CIAs; custom chips; blitter
+- `src/amiga/`: bus, memory map and master clock; CIAs; custom chips; blitter;
+  floppy drive
 - `src/m68k/`: 68000 state and exceptions, addressing modes, arithmetic, decoding
 - `src/video/`: window, Metal filter shader and frame pacing
 - `src/demo.mla`: the built-in demo
