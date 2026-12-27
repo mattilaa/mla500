@@ -1,0 +1,228 @@
+/// \file paula_tests.mla
+/// \brief Sound: sample playback by DMA and CPU, pitch, interrupts, and the four-channel
+/// audio processor through std::audio.
+
+mod std::testing;
+mod std::audio;
+mod std::audio::controller;
+mod amiga::bus;
+mod amiga::custom;
+mod amiga::paula;
+mod audio::mixer;
+use std::testing::*;
+use std::audio::PcmBlock;
+use std::audio::controller::*;
+use amiga::bus::*;
+use amiga::custom::*;
+use amiga::paula::*;
+use audio::mixer::*;
+
+fn near(expected: f64, actual: f64, within: f64) -> void {
+    if actual < expected - within || actual > expected + within {
+        println!("expected {} but got {}", expected, actual);
+    }
+    expect_true(actual >= expected - within && actual <= expected + within);
+}
+
+// Idle for `lines` raster lines.
+fn run_lines(b: &mut Bus, lines: i64) -> void {
+    var k: i64 = 0;
+    while k < lines * 227 {
+        b.idle(2u32);
+        k += 1;
+    }
+}
+
+// Channel `n` plays `words` words at 0x1000, a square wave of +100 and -100.
+fn start(b: &mut Bus, n: u32, words: u32, period: u32) -> void {
+    // RAM instead of ROM at address 0
+    b.poke16(0xBFE200u32, 3u32);
+    b.poke16(0xBFE000u32, 2u32);
+    var k: u32 = 0u32;
+    while k < words {
+        b.poke16(0x1000u32 + k * 2u32, k < words / 2u32 ? 0x6464u32 : 0x9C9Cu32);
+        k += 1u32;
+    }
+    let base: u32 = 0xDFF0A0u32 + n * 16u32;
+    b.poke16(base, 0u32);
+    b.poke16(base + 2u32, 0x1000u32);
+    b.poke16(base + 4u32, words);
+    b.poke16(base + 6u32, period);
+    b.poke16(base + 8u32, 64u32);
+    b.poke16(0xDFF096u32, 0x8200u32 | (1u32 << n));
+}
+
+// Rising edges of a channel in the last second (5000 frames at most are kept).
+fn edges(p: &Paula, part: i64, count: i64) -> i64 {
+    var found: i64 = 0;
+    var k: i64 = p.made - count;
+    while k < p.made {
+        if p.frame(k - 1, part) <= f32(0.0) && p.frame(k, part) > f32(0.0) {
+            found += 1;
+        }
+        k += 1;
+    }
+    return found;
+}
+
+#[test]
+fn test_dma_plays_at_the_right_pitch() -> void {
+    var b: Bus = Bus::amiga(false);
+    // 32 samples of 222 clocks: 3546895 / 222 / 32 = 499.3 Hz.
+    start(&mut b, 0u32, 16u32, 222u32);
+    run_lines(&mut b, 1600);
+    // 4800 frames are a tenth of a second.
+    near(50.0, f64(edges(&b.custom.paula, 0, 4800)), 1.0);
+    expect_eq_i64(0, edges(&b.custom.paula, 1, 4800));
+    // 100 of 128 at full volume
+    var peak: f64 = 0.0;
+    var k: i64 = b.custom.paula.made - 200;
+    while k < b.custom.paula.made {
+        let value: f64 = f64(b.custom.paula.frame(k, 0));
+        peak = value > peak ? value : peak;
+        k += 1;
+    }
+    near(0.78125, peak, 0.0001);
+}
+
+#[test]
+fn test_a_faster_machine_keeps_the_pitch() -> void {
+    var b: Bus = Bus::amiga(false);
+    // 20% faster, as on a 60 Hz display: Paula's clock is slower for the machine.
+    b.custom.paula.pace = 54526;
+    start(&mut b, 2u32, 16u32, 222u32);
+    let before: i64 = b.custom.paula.made;
+    run_lines(&mut b, 1880);
+    // A second of the host's time still has 48000 frames, and the note 499 Hz.
+    near(1880.0 * 227.0 / 3546895.0 / 1.202 * 48000.0, f64(b.custom.paula.made - before), 3.0);
+    near(50.0, f64(edges(&b.custom.paula, 2, 4800)), 1.0);
+}
+
+#[test]
+fn test_interrupts_and_repeat() -> void {
+    var b: Bus = Bus::amiga(false);
+    start(&mut b, 1u32, 4u32, 400u32);
+    run_lines(&mut b, 1);
+    // One at the start, when the location has been copied
+    expect_eq_i64(0x100, i64(b.custom.intreq & 0x780u32));
+    b.poke16(0xDFF09Cu32, 0x0780u32);
+    // Another sample next: silence at 0x2000.
+    b.poke16(0xDFF0B2u32, 0x2000u32);
+    b.poke16(0xDFF0B4u32, 1u32);
+    run_lines(&mut b, 4);
+    expect_eq_i64(0, i64(b.custom.intreq & 0x780u32));
+    // The last word starts after 2400 clocks, 10.6 lines.
+    run_lines(&mut b, 7);
+    expect_eq_i64(0x100, i64(b.custom.intreq & 0x780u32));
+    run_lines(&mut b, 10);
+    near(0.0, f64(b.custom.paula.frame(b.custom.paula.made - 1, 1)), 0.0001);
+    // Off: no more interrupts once the last one is not answered.
+    b.poke16(0xDFF096u32, 0x0002u32);
+    run_lines(&mut b, 20);
+    expect_eq_i64(0, i64(b.custom.paula.channels[1].state));
+}
+
+#[test]
+fn test_cpu_supplies_samples() -> void {
+    var b: Bus = Bus::amiga(false);
+    b.poke16(0xDFF0D6u32, 300u32);
+    b.poke16(0xDFF0D8u32, 32u32);
+    b.poke16(0xDFF0DAu32, 0x40C0u32);
+    expect_eq_i64(0x400, i64(b.custom.intreq & 0x780u32));
+    b.idle(400u32);
+    // 64 of 128 at half volume, then the same below zero
+    near(0.25, f64(b.custom.paula.frame(b.custom.paula.made - 1, 3)), 0.001);
+    b.idle(700u32);
+    near(-0.25, f64(b.custom.paula.frame(b.custom.paula.made - 1, 3)), 0.001);
+}
+
+#[test]
+fn test_volume_modulation() -> void {
+    var b: Bus = Bus::amiga(false);
+    // Channel 0 sets the volume of channel 1 and is silent itself.
+    b.poke16(0xDFF09Eu32, 0x8001u32);
+    b.poke16(0xDFF0A6u32, 1000u32);
+    b.poke16(0xDFF0AAu32, 16u32);
+    expect_eq_i64(16, i64(b.custom.paula.channels[1].volume));
+    run_lines(&mut b, 3);
+    near(0.0, f64(b.custom.paula.frame(b.custom.paula.made - 1, 0)), 0.0001);
+}
+
+#[test]
+fn test_led_switches_the_filter() -> void {
+    var b: Bus = Bus::amiga(false);
+    expect_true(!b.custom.paula.led);
+    b.poke16(0xBFE200u32, 3u32);
+    b.poke16(0xBFE000u32, 0u32);
+    expect_true(b.custom.paula.led);
+    b.poke16(0xBFE000u32, 2u32);
+    expect_true(!b.custom.paula.led);
+}
+
+#[test]
+fn test_dma_takes_bus_slots() -> void {
+    var b: Bus = Bus::amiga(false);
+    start(&mut b, 0u32, 16u32, 222u32);
+    expect_true(b.custom.slot_taken(0x0Du32));
+    expect_true(!b.custom.slot_taken(0x0Fu32));
+}
+
+// Loudness of one side of a block played by the processor, for a 6 kHz square wave
+// in `channel`.
+fn play_block(m: &mut Mixer, c: AudioController, block: PcmBlock, channel: i64, led: bool, right: bool) -> f64 {
+    var p: Paula {};
+    p.power_on();
+    var k: i64 = 0;
+    unsafe {
+        while k < 2048 {
+            p.frames[k * 5 + channel] = (k & 4) == 0 ? f32(1.0) : f32(-1.0);
+            p.frames[k * 5 + 4] = led ? f32(1.0) : f32(0.0);
+            k += 1;
+        }
+    }
+    m.write(p.frames, 0, 2048);
+    c.process(block, 2048);
+    var sum: f64 = 0.0;
+    k = 1024;
+    while k < 2048 {
+        let value: f64 = f64(right ? block.right(k) : block.left(k));
+        sum += value < 0.0 ? -value : value;
+        k += 1;
+    }
+    return sum / 1024.0;
+}
+
+#[test]
+fn test_four_channel_processor() -> void {
+    var m: Mixer {};
+    m.power_on();
+    m.set_separation(1.0);
+    expect_true(Mixer::install());
+    let made: result<AudioController, str8> = AudioController::new(48000, 64);
+    let c: AudioController = made.unwrap();
+    expect_eq_i32(0, c.load_processor(m.path()));
+    let blocks: result<PcmBlock, str8> = PcmBlock::new(2048);
+    let block: PcmBlock = blocks.unwrap();
+    // Channels 0 and 3 are left, 1 and 2 right.
+    let loud: f64 = play_block(&mut m, c, block, 0, false, false);
+    expect_true(loud > 0.02);
+    near(0.0, play_block(&mut m, c, block, 0, false, true), 0.0001);
+    near(loud, play_block(&mut m, c, block, 3, false, false), loud * 0.02);
+    near(loud, play_block(&mut m, c, block, 1, false, true), loud * 0.02);
+    near(loud, play_block(&mut m, c, block, 2, false, true), loud * 0.02);
+    // The LED filter takes out most of 6 kHz.
+    expect_true(play_block(&mut m, c, block, 0, true, false) < loud * 0.4);
+    // Mono and channel levels
+    m.set_separation(0.0);
+    near(loud * 0.5, play_block(&mut m, c, block, 0, false, true), loud * 0.02);
+    m.set_level(0, 0.0);
+    near(0.0, play_block(&mut m, c, block, 0, false, true), 0.0001);
+    expect_eq_i64(0, m.gaps());
+    expect_eq_i64(0, m.fill());
+    // Nothing queued: a gap, without noise.
+    c.process(block, 64);
+    expect_eq_i64(1, m.gaps());
+    expect_eq_i64(0, c.processor_errors());
+    c.close();
+    block.close();
+}

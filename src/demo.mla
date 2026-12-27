@@ -1,9 +1,10 @@
 /// \file demo.mla
-/// \brief Built-in test program: a scrolling picture with a copper sky, for judging motion
-/// and filters without a Kickstart ROM.
+/// \brief Built-in test program: a scrolling picture with a copper sky and a tune, for
+/// judging motion, filters and sound without a Kickstart ROM.
 ///
 /// The picture repeats every 320 pixels in a bitmap 672 pixels wide. A vertical blank
-/// handler in ROM moves it by two pixels a frame through the copper list and BPLCON1.
+/// handler in ROM moves it by two pixels a frame through the copper list and BPLCON1,
+/// and starts a note every eight frames.
 
 mod amiga::bus;
 use amiga::bus::*;
@@ -105,7 +106,7 @@ impl Demo {
         d.put(&mut bus, [0x0007, 0xFFF0, 0x00F8, 0x0010, 0, 0, 0, 0,
             0x13FC, 0x0003, 0x00BF, 0xE201,  // F80010 move.b #3,$BFE201
             0x13FC, 0x0002, 0x00BF, 0xE001,  // F80018 move.b #2,$BFE001
-            0x21FC, 0x00F8, 0x00C0, 0x006C,  // F80020 move.l #$F800C0,$6C.w
+            0x21FC, 0x00F8, 0x0100, 0x006C,  // F80020 move.l #$F80100,$6C.w
             0x4DF9, 0x00DF, 0xF000,          // F80028 lea $DFF000,a6
             0x41FA, 0x0018,                  // F8002E lea F80048(pc),a0
             0x3218,                          // F80032 move.w (a0)+,d1
@@ -120,9 +121,12 @@ impl Demo {
             0x008E, 0x2C81, 0x0090, 0x2CC1, 0x0092, 0x0030, 0x0094, 0x00D0,
             0x0108, 0x002A, 0x010A, 0x002A, 0x0080, 0x0000, 0x0082, 0x1000,
             0x0182, 0x0502, 0x0184, 0x0813, 0x0186, 0x0B24, 0x0188, 0x0E53,
-            0x018A, 0x0F97, 0x018C, 0x0FDC, 0x018E, 0x0FFF, 0x0096, 0x8380,
+            0x018A, 0x0F97, 0x018C, 0x0FDC, 0x018E, 0x0FFF,
+            0x00A0, 0x0000, 0x00A2, 0xE000, 0x00A4, 0x0010, 0x00A6, 0x00FC, 0x00A8, 0x0000,
+            0x00B0, 0x0000, 0x00B2, 0xE000, 0x00B4, 0x0010, 0x00B6, 0x03F0, 0x00B8, 0x0014,
+            0x0096, 0x8383,
             0x009A, 0xC020, 0xFFFF]);
-        d.at = start + 0xC0u32;
+        d.at = start + 0x100u32;
         d.put(&mut bus, [
             0x5447,                          // addq.w #2,d7
             0x0C47, 0x0140,                  // cmpi.w #320,d7
@@ -144,10 +148,34 @@ impl Demo {
             0x31C0, 0x1012,                  // move.w d0,$1012.w
             0x0640, 0x3480,                  // addi.w #13440,d0
             0x31C0, 0x101A,                  // move.w d0,$101A.w
+            0x3007,                          // move.w d7,d0
+            0x0240, 0x000E,                  // andi.w #14,d0
+            0x3400,                          // move.w d0,d2
+            0xD442,                          // add.w d2,d2
+            0x4442,                          // neg.w d2
+            0x0642, 0x0028,                  // addi.w #40,d2
+            0x33C2, 0x00DF, 0xF0A8,          // move.w d2,AUD0VOL
+            0x4A40,                          // tst.w d0
+            0x6618,                          // bne.s to the write to INTREQ
+            0x3007,                          // move.w d7,d0
+            0xE648,                          // lsr.w #3,d0
+            0x343B, 0x001C,                  // move.w bass(pc,d0.w),d2
+            0x33C2, 0x00DF, 0xF0B6,          // move.w d2,AUD1PER
+            0x303B, 0x003A,                  // move.w lead(pc,d0.w),d0
+            0x33C0, 0x00DF, 0xF0A6,          // move.w d0,AUD0PER
             0x33FC, 0x0020, 0x00DF, 0xF09C,  // move.w #$0020,INTREQ
-            0x4E73]);                        // rte
+            0x4E73,                          // rte
+            // Periods of A2, F2, C3 and G2, and of broken chords above them
+            1008, 1008, 1008, 1008, 1008, 1270, 1270, 1270, 1270, 1270,
+            847, 847, 847, 847, 847, 1131, 1131, 1131, 1131, 1131,
+            252, 212, 168, 126, 168, 252, 212, 159, 126, 159,
+            283, 212, 168, 141, 168, 283, 224, 189, 141, 189]);
+        // One triangle wave of 32 samples
+        d.at = 0xE000u32;
+        d.put(&mut bus, [0x0010, 0x2030, 0x4050, 0x6070, 0x7F70, 0x6050, 0x4030, 0x2010,
+                         0x00F0, 0xE0D0, 0xC0B0, 0xA090, 0x8190, 0xA0B0, 0xC0D0, 0xE0F0]);
         var k: u32 = 0u32;
-        while k < 0x140u32 {
+        while k < 0x200u32 {
             bus.poke_rom(i64(k), bus.peek16(start + k));
             k += 2u32;
         }

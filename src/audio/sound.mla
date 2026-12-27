@@ -1,0 +1,182 @@
+/// \file sound.mla
+/// \brief Sound output through std::audio's Core Audio HAL controller, with as little delay
+/// as the computer manages.
+///
+/// The delay is the hardware buffer plus what waits in the mixer's ring. `feed` watches how
+/// much the audio thread leaves over and runs Paula up to 4% faster or slower than the machine to
+/// keep that at a small reserve. That does not change the pitch. The reserve grows when there
+/// was a gap and shrinks again later, but not to a size that turned out to be too small.
+
+mod std::audio;
+mod std::strbuf;
+mod std::audio::controller;
+mod amiga::sys;
+mod audio::mixer;
+use std::audio::default_output_device_id;
+use std::audio::controller::*;
+use std::strbuf::len;
+use amiga::sys::*;
+use audio::mixer::*;
+
+pub struct Sound {
+    var device: AudioController;
+    var on: bool;
+    var mixer: Mixer;
+    var buffer: i64;
+    var rate: f64;
+    // Frames that should be left over, and the correction of Paula's speed.
+    var reserve: i64;
+    var smallest: i64;
+    var calm: i64;
+    var trim: f64;
+    // Paula's frames queued so far, and gaps already dealt with.
+    var taken: i64;
+    var known_gaps: i64;
+    var last_feed: i64;
+    var last_check: i64;
+    var last_look: i64;
+    var clock: i64;
+    var device_id: i64;
+    // For statistics: gaps while running normally, and the longest queue.
+    var gaps: i64;
+    var longest: i64;
+};
+
+impl Sound {
+    pub fn power_on(self: &mut Self) -> void {
+        self.mixer.power_on();
+        self.reserve = 32;
+        self.smallest = 32;
+        self.buffer = 64;
+        self.rate = 48000.0;
+    }
+
+    /// @brief Open the default output with a hardware buffer of `frames`. Returns an error
+    /// message or "".
+    pub fn open(self: &mut Self, frames: i64) -> str8 {
+        self.buffer = frames;
+        if !Mixer::install() {
+            return "the audio processor is missing";
+        }
+        self.device_id = default_output_device_id();
+        let opened: result<AudioController, str8> = AudioController::open(-1, frames);
+        if opened.is_err() {
+            return opened.unwrap_err();
+        }
+        self.device = opened.unwrap();
+        if self.device.load_processor(self.mixer.path()) != 0 {
+            self.device.close();
+            return "the audio processor does not load";
+        }
+        let gain: AudioEvent = AudioEvent { kind: AudioEventKind::MasterGain,
+            midi: AudioMidiEvent { channel: 0, note: 0, velocity: 0 }, source: 0, frame: -1, sample: 0, gain: 1.0 };
+        self.device.post(gain, 0);
+        self.rate = f64(self.device.sample_rate());
+        if self.device.start() != 0 {
+            self.device.close();
+            return "the output device does not start";
+        }
+        self.on = true;
+        self.clock = -1;
+        self.last_feed = 0;
+        return "";
+    }
+
+    pub fn close(self: &mut Self) -> void {
+        if self.on {
+            self.device.close();
+        }
+        self.on = false;
+    }
+
+    /// @brief Hardware buffer in frames. The device may not accept the one asked for.
+    pub fn buffer_frames(self: &Self) -> i64 {
+        return self.on ? self.device.buffer_frames() : 0;
+    }
+
+    // Follow the system's output device, for example when headphones are plugged in.
+    fn check_device(self: &mut Self, now: i64) -> void {
+        if now - self.last_look < 1000000000 {
+            return;
+        }
+        self.last_look = now;
+        let clock: i64 = self.device.frame_clock();
+        if clock == self.clock || default_output_device_id() != self.device_id {
+            self.close();
+            let problem: str8 = self.open(self.buffer);
+            if len(problem) > 0 {
+                eprintln!("warning: no sound: {}", problem);
+            }
+            return;
+        }
+        self.clock = clock;
+    }
+
+    /// @brief Queue what Paula has played since the last call: its ring and its number of
+    /// frames made so far. Returns the pace for Paula in a machine that runs at `speed`
+    /// times the speed of a real one.
+    pub fn feed(self: &mut Self, frames: ptr<f32>, made: i64, speed: f64) -> i64 {
+        let count: i64 = made - self.taken;
+        let first: i64 = self.taken;
+        self.taken = made;
+        if self.on {
+            let now: i64 = monotonic_ns();
+            self.check_device(now);
+            // After a stop, for example while the window is moved, there is no use in
+            // playing late sound or in judging the gap.
+            let resumed: bool = now - self.last_feed > 40000000;
+            self.last_feed = now;
+            if count <= 8192 && self.mixer.fill() < 4096 {
+                self.mixer.write(frames, first, count);
+            }
+            let fill: i64 = self.mixer.fill();
+            self.longest = fill > self.longest ? fill : self.longest;
+            if resumed {
+                self.known_gaps = self.mixer.gaps();
+                self.mixer.take_lowest();
+                self.last_check = now;
+            } else if now - self.last_check > 100000000 {
+                self.last_check = now;
+                self.correct();
+            }
+        }
+        return i64(65536.0 / speed * (1.0 + self.trim));
+    }
+
+    fn correct(self: &mut Self) -> void {
+        let gaps: i64 = self.mixer.gaps();
+        if gaps != self.known_gaps {
+            self.gaps += gaps - self.known_gaps;
+            self.known_gaps = gaps;
+            // A single gap after a quiet time means that the reserve is too small.
+            if self.calm > 50 && self.smallest < 512 {
+                self.smallest = self.reserve + 16;
+            }
+            self.calm = 0;
+            self.reserve = self.reserve < 1024 ? self.reserve + 32 : self.reserve;
+        }
+        // Called ten times a second.
+        self.calm += 1;
+        if self.calm > 100 && self.reserve > self.smallest {
+            self.reserve -= 1;
+        }
+        let lowest: i64 = self.mixer.take_lowest();
+        if lowest < Mixer::ring_frames() {
+            let wanted: f64 = f64(self.reserve - lowest) * 0.0004;
+            self.trim = wanted > 0.04 ? 0.04 : wanted < -0.04 ? -0.04 : wanted;
+        }
+    }
+
+    /// @brief One line about the sound since the last call.
+    pub fn report(self: &mut Self) -> str8 {
+        if !self.on {
+            return "no sound";
+        }
+        let line: str8 = format!("sound {:.1f} ms queued, {} gaps, {:.0f}%% load",
+                                 f64(self.longest + self.buffer_frames()) * 1000.0 / self.rate, self.gaps,
+                                 self.device.dsp_load() * 100.0);
+        self.longest = 0;
+        self.gaps = 0;
+        return line;
+    }
+}

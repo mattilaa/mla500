@@ -12,6 +12,8 @@ mod m68k::cpu;
 mod video::screen;
 mod control::words;
 mod control::socket;
+mod audio::mixer;
+mod audio::sound;
 mod demo;
 mod machine;
 mod emulator;
@@ -26,6 +28,8 @@ use m68k::cpu::*;
 use video::screen::*;
 use control::words::*;
 use control::socket::*;
+use audio::mixer::*;
+use audio::sound::*;
 use demo::*;
 use machine::*;
 use emulator::*;
@@ -68,6 +72,10 @@ fn main(argc: i32, args: list<str8>) -> i32 {
     ap.option("vignette", "", "crt: darker corners, 0-100", "25");
     ap.option("brightness", "", "Brightness of any filter, 50-200", "100");
     ap.option("mouse-speed", "", "Mouse speed, 10-400", "100");
+    ap.option("volume", "", "Sound volume, 0-100", "100");
+    ap.option("stereo", "", "Separation of left and right: 100 as on an A500, 0 mono", "70");
+    ap.option("audio-buffer", "", "Core Audio HAL buffer in frames, 16-2048. Smaller means less delay", "64");
+    ap.flag("no-sound", "", "Do not open the sound output");
     ap.flag("arrows", "", "Use the arrow keys as a joystick, with right Alt or right Ctrl to fire");
     ap.option("screenshot", "", "Write a PNG file instead of opening a window", "");
     ap.option("frames", "", "Frames to run before the screenshot", "100");
@@ -112,6 +120,15 @@ fn main(argc: i32, args: list<str8>) -> i32 {
     let height: i64 = whole_number(r.get("height"), 288, 4320);
     if frames < 1 || height < 288 {
         options.problem = "--frames or --height is out of range";
+    }
+    let volume: i64 = whole_number(r.get("volume"), 0, 100);
+    let stereo: i64 = whole_number(r.get("stereo"), 0, 100);
+    let audio_buffer: i64 = whole_number(r.get("audio-buffer"), 16, 2048);
+    if volume < 0 || stereo < 0 {
+        options.problem = "--volume and --stereo must be whole numbers from 0 to 100";
+    }
+    if audio_buffer < 16 {
+        options.problem = "--audio-buffer must be a whole number from 16 to 2048";
     }
     if len(options.problem) > 0 {
         eprintln!("error: {}", options.problem);
@@ -162,6 +179,15 @@ fn main(argc: i32, args: list<str8>) -> i32 {
     let path: str8 = r.get("screenshot");
     if len(path) > 0 {
         return m.screenshot(options.look, path, frames, height);
+    }
+    m.sound.power_on();
+    m.sound.mixer.set_volume(f64(volume) / 100.0);
+    m.sound.mixer.set_separation(f64(stereo) / 100.0);
+    if !r.flag("no-sound") {
+        let problem: str8 = m.sound.open(audio_buffer);
+        if len(problem) > 0 {
+            eprintln!("warning: no sound: {}", problem);
+        }
     }
     m.server.fd = -1;
     m.caller.fd = -1;

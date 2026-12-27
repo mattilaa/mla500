@@ -7,6 +7,7 @@ mod amiga::bus;
 mod amiga::custom;
 mod amiga::floppy;
 mod amiga::input;
+mod amiga::paula;
 mod m68k::cpu;
 mod m68k::ea;
 mod m68k::decode;
@@ -17,6 +18,7 @@ mod video::screen;
 mod control::words;
 mod control::socket;
 mod control::commands;
+mod audio::sound;
 mod machine;
 use std::strbuf::len;
 use amiga::sys::*;
@@ -24,6 +26,7 @@ use amiga::bus::*;
 use amiga::custom::*;
 use amiga::floppy::*;
 use amiga::input::*;
+use amiga::paula::*;
 use m68k::cpu::*;
 use m68k::ea::*;
 use m68k::decode::*;
@@ -31,6 +34,7 @@ use video::pacing::*;
 use video::screen::*;
 use control::socket::*;
 use control::commands::*;
+use audio::sound::*;
 use machine::*;
 
 fn print_state(cpu: &Cpu) -> void {
@@ -97,6 +101,62 @@ impl Machine {
         }
     }
 
+    // Things that can happen at any time: input, dropped disks and the reset key.
+    fn take_input(self: &mut Self, screen: &mut Screen) -> void {
+        screen.poll(&mut self.cpu.bus.custom.input);
+        if screen.reset_wanted {
+            screen.reset_wanted = false;
+            self.cpu.reset();
+        }
+        if len(screen.dropped) > 0 {
+            let trouble: str8 = self.cpu.bus.custom.disk.drives[0].insert(screen.dropped);
+            if len(trouble) > 0 {
+                eprintln!("error: {}: {}", screen.dropped, trouble);
+            }
+            screen.dropped = "";
+        }
+    }
+
+    // Run to `part` of the way through frame `goal`, evenly spread over the time until
+    // `finish`, so that sound is made just before it is needed and input is taken as late
+    // as possible. Returns the time spent working.
+    fn run_slices(self: &mut Self, screen: &mut Screen, goal: i64, part: f64, finish: i64, speed: f64) -> i64 {
+        let lines: f64 = f64(self.cpu.bus.custom.lines_in_frame());
+        let start: i64 = monotonic_ns();
+        let from: f64 = f64(self.cpu.bus.custom.frames - goal) + f64(self.cpu.bus.custom.line) / lines;
+        // One slice for each millisecond.
+        let slices: i64 = finish - start < 1000000 ? 1 : (finish - start) / 1000000;
+        var busy: i64 = 0;
+        var k: i64 = 1;
+        while k <= slices {
+            let begin: i64 = monotonic_ns();
+            let target: f64 = from + (part - from) * f64(k) / f64(slices);
+            // Halt at every frame on the way to show it.
+            while !self.cpu.halted {
+                let shown: i64 = self.cpu.bus.custom.frames;
+                let whole: i64 = target < 0.0 ? -1 - i64(-target) : i64(target);
+                if shown >= goal + whole {
+                    self.run_to(goal + whole, u32((target - f64(whole)) * lines));
+                } else {
+                    self.run_to(shown + 1, 0u32);
+                }
+                if self.cpu.bus.custom.frames == shown {
+                    break;
+                }
+                screen.upload(&self.cpu.bus.custom);
+            }
+            self.cpu.bus.custom.paula.pace = self.sound.feed(self.cpu.bus.custom.paula.frames,
+                self.cpu.bus.custom.paula.made, speed);
+            busy += monotonic_ns() - begin;
+            if k < slices {
+                screen.wait_until(start + (finish - start) * k / slices);
+                self.take_input(&mut screen);
+            }
+            k += 1;
+        }
+        return busy;
+    }
+
     pub fn play(self: &mut Self, look: Look, fullscreen: bool, headless: bool, lock: bool, stats: bool) -> i32 {
         var screen: Screen {};
         let problem: str8 = headless ? screen.open_offscreen(look, 750, 576) : screen.open_window(look, fullscreen);
@@ -104,57 +164,70 @@ impl Machine {
             eprintln!("error: {}", problem);
             return 1;
         }
+        self.cpu.bus.custom.paula.set_rate(self.sound.rate);
         var pacer: Pacer = Pacer::new(screen.refresh_rate(), lock);
+        // The frame being run, and the time kept free for drawing before a refresh.
+        var goal: i64 = self.cpu.bus.custom.frames;
+        var margin: i64 = 3000000;
         var refreshes: i64 = 0;
         var frames: i64 = 0;
         var busy: i64 = 0;
         var since: i64 = monotonic_ns();
+        var last: i64 = since;
+        // Mean time between refreshes, for the pace of the sound.
+        var mean: f64 = 1000000000.0 / pacer.refresh;
         while screen.open && !self.cpu.halted {
-            screen.poll(&mut self.cpu.bus.custom.input);
-            if screen.reset_wanted {
-                screen.reset_wanted = false;
-                self.cpu.reset();
-            }
-            if len(screen.dropped) > 0 {
-                let trouble: str8 = self.cpu.bus.custom.disk.drives[0].insert(screen.dropped);
-                if len(trouble) > 0 {
-                    eprintln!("error: {}: {}", screen.dropped, trouble);
-                }
-                screen.dropped = "";
-            }
+            self.take_input(&mut screen);
             self.take_commands(&mut screen);
-            let begin: i64 = monotonic_ns();
-            var count: i64 = self.paused ? 0 : pacer.next();
-            while count > 0 {
-                self.run_frame();
-                screen.upload(&self.cpu.bus.custom);
-                frames += 1;
-                count -= 1;
+            let period: i64 = i64(1000000000.0 / pacer.refresh);
+            if !self.paused {
+                let count: i64 = pacer.next();
+                goal += count;
+                frames += count;
+                var speed: f64 = pacer.frame_rate() / Pacer::pal_rate();
+                if pacer.locked {
+                    speed = speed * f64(period) / mean;
+                }
+                busy += self.run_slices(&mut screen, goal, pacer.part(), last + period - margin, speed);
             }
+            let begin: i64 = monotonic_ns();
             screen.draw(self.paused ? 1.0 : pacer.weight());
             busy += monotonic_ns() - begin;
             screen.present();
+            var now: i64 = monotonic_ns();
             if screen.visible() {
-                pacer.measure(monotonic_ns(), lock);
+                pacer.measure(now, lock);
+                let missed: i64 = (now - last + period / 2) / period - 1;
+                if missed > 0 && missed < 4 {
+                    pacer.missed(missed);
+                    // Start drawing earlier.
+                    margin = margin < period ? margin + 250000 : margin;
+                }
             } else {
                 // Presenting does not wait for a covered window.
                 pacer.measure(0, lock);
-                screen.wait(pacer.refresh);
+                screen.wait_until(last + period);
+                now = monotonic_ns();
             }
+            if now - last < period * 4 {
+                mean += (f64(now - last) - mean) / 32.0;
+            }
+            // Without a display to wait for, keep the average rate exact.
+            last = !screen.visible() && now - last < period * 2 ? last + period : now;
             refreshes += 1;
-            let now: i64 = monotonic_ns();
             if stats && now - since >= 1000000000 {
                 let seconds: f64 = f64(now - since) / 1000000000.0;
-                println!("{:.1f} refreshes/s, {:.1f} Amiga frames/s ({}), {:.1f} ms work per refresh",
+                println!("{:.1f} refreshes/s, {:.1f} Amiga frames/s ({}), {:.1f} ms work per refresh, {}",
                          f64(refreshes) / seconds, f64(frames) / seconds,
                          pacer.locked ? "locked" : "blended",
-                         f64(busy) / f64(refreshes) / 1000000.0);
+                         f64(busy) / f64(refreshes) / 1000000.0, self.sound.report());
                 since = now;
                 refreshes = 0;
                 frames = 0;
                 busy = 0;
             }
         }
+        self.sound.close();
         screen.close();
         return self.halted();
     }

@@ -4,7 +4,7 @@
 set -u
 dir=$(mktemp -d /tmp/mla500-test.XXXXXX)
 socket=$dir/socket
-"$1/mla500" --demo --headless --socket "$socket" > "$dir/log" 2>&1 &
+"$1/mla500" --demo --headless --no-sound --socket "$socket" > "$dir/log" 2>&1 &
 server=$!
 trap 'kill $server 2>/dev/null; rm -rf "$dir"' EXIT
 
@@ -65,6 +65,10 @@ works filter raw
 expect "filter: raw" status
 expect "scanlines" set glow 101
 works set brightness 120
+works set volume 50
+expect "from 0 to 100" set stereo 101
+works channel 3 0
+expect "channel 0-3" channel 4 0
 works screenshot "$dir/shot.png"
 [ "$(head -c 4 "$dir/shot.png" | tail -c 3)" = PNG ] || fail "no screenshot"
 expect "unknown command" dance

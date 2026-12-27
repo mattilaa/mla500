@@ -1,0 +1,304 @@
+/// \file paula.mla
+/// \brief Sound part of Paula: four sample channels with DMA, volume, period, interrupts
+/// and modulation of one channel by another.
+///
+/// Every channel plays 8-bit samples from chip RAM, a new one each `period` colour clocks.
+/// The machine may run faster than a real one (see Pacer), but `pace` makes Paula's clock
+/// follow real time, so notes always have their true pitch.
+///
+/// Sound comes out as frames of five numbers: the four channels, each from -1 to 1, and
+/// whether the power LED, which switches a low-pass filter, is on. Each number is the mean
+/// of the channel over one frame.
+
+mod amiga::sys;
+use amiga::sys::*;
+
+pub struct Channel {
+    // As written by software. DMA copies the first two when it starts and when it repeats.
+    var location: u32;
+    var length: u32;
+    var period: u32;
+    var volume: u32;
+    // 0 idle, 1 and 5 waiting for the first and second word, 2 and 3 playing the high and
+    // low byte of a word. The numbers are those of the Hardware Reference Manual.
+    var state: u32;
+    var enabled: bool;
+    var pointer: u32;
+    var left: u32;
+    // AUDxDAT, and the word being played.
+    var next: u32;
+    var word: u32;
+    // Needs the next word from memory.
+    var wanted: bool;
+    // The word in `next` starts the sample again, which is announced with an interrupt.
+    var repeated: bool;
+    var sample: i64;
+    // Paula clocks until the next byte, times 65536.
+    var timer: i64;
+    // Sum for the current frame.
+    var sum: i64;
+};
+
+pub struct Paula {
+    var channels: fixedarray<Channel, 4>;
+    // ADKCON bits 0-7: channels that change the volume or period of the next one.
+    var modulation: u32;
+    var led: bool;
+    // Paula clocks per colour clock and per frame of sound, times 65536.
+    var pace: i64;
+    var frame_clocks: i64;
+    var frame_left: i64;
+    // Finished frames in a ring of 8192, and how many there have been.
+    var frames: ptr<f32>;
+    var made: i64;
+};
+
+impl Paula {
+    /// @brief Colour clocks per second of a PAL machine.
+    pub fn clock_rate() -> f64 {
+        return 3546895.0;
+    }
+
+    pub fn power_on(self: &mut Self) -> void {
+        unsafe {
+            self.frames = ptr_from_address<f32>(ptr_address(alloc_bytes(8192 * 5 * 4)));
+        }
+        self.pace = 65536;
+        self.set_rate(48000.0);
+        self.reset();
+    }
+
+    /// @brief Set the number of sound frames per second.
+    pub fn set_rate(self: &mut Self, rate: f64) -> void {
+        self.frame_clocks = i64(Paula::clock_rate() / rate * 65536.0);
+        self.frame_left = self.frame_clocks;
+    }
+
+    pub fn reset(self: &mut Self) -> void {
+        self.modulation = 0u32;
+        self.led = false;
+        var n: i64 = 0;
+        while n < 4 {
+            self.channels[n].state = 0u32;
+            self.channels[n].enabled = false;
+            self.channels[n].wanted = false;
+            self.channels[n].repeated = false;
+            self.channels[n].volume = 0u32;
+            self.channels[n].sample = 0;
+            n += 1;
+        }
+    }
+
+    /// @brief Value `part` (0-3 channels, 4 LED) of frame `index`.
+    pub fn frame(self: &Self, index: i64, part: i64) -> f32 {
+        unsafe {
+            return self.frames[(index & 8191) * 5 + part];
+        }
+    }
+
+    // ---- registers ----
+
+    /// @brief Write word `which` (0-7) of channel `n`. Returns interrupts to request.
+    pub fn write(self: &mut Self, n: i64, which: u32, value: u32) -> u32 {
+        switch which {
+            case 0u32: {
+                self.channels[n].location = (value << 16) | (self.channels[n].location & 0xFFFFu32);
+            }
+            case 1u32: {
+                self.channels[n].location = (self.channels[n].location & 0xFFFF0000u32) | (value & 0xFFFEu32);
+            }
+            case 2u32: { self.channels[n].length = value; }
+            case 3u32: { self.channels[n].period = value; }
+            case 4u32: { self.set_volume(n, value); }
+            case 5u32: {
+                self.channels[n].next = value;
+                if !self.channels[n].enabled && self.channels[n].state == 0u32 {
+                    return self.play_next(n);
+                }
+            }
+            default: { return 0u32; }
+        }
+        return 0u32;
+    }
+
+    fn set_volume(self: &mut Self, n: i64, value: u32) -> void {
+        self.channels[n].volume = (value & 0x40u32) != 0u32 ? 64u32 : value & 0x3Fu32;
+    }
+
+    /// @brief DMACON changed: bit n of `on` enables DMA for channel n.
+    pub fn set_dma(self: &mut Self, on: u32) -> void {
+        var n: i64 = 0;
+        while n < 4 {
+            let enabled: bool = ((on >> u32(n)) & 1u32) != 0u32;
+            if enabled && !self.channels[n].enabled && self.channels[n].state == 0u32 {
+                self.channels[n].pointer = self.channels[n].location;
+                self.channels[n].left = self.channels[n].length;
+                self.channels[n].wanted = true;
+                self.channels[n].repeated = false;
+                self.channels[n].state = 1u32;
+            }
+            if !enabled {
+                self.channels[n].wanted = false;
+                if self.channels[n].state == 1u32 || self.channels[n].state == 5u32 {
+                    self.channels[n].state = 0u32;
+                }
+            }
+            self.channels[n].enabled = enabled;
+            n += 1;
+        }
+    }
+
+    // ---- DMA ----
+
+    /// @brief Channel that can use colour clock `h`, or -1.
+    pub fn slot(h: u32) -> i64 {
+        return h >= 0x0Du32 && h <= 0x13u32 && (h & 1u32) != 0u32 ? i64((h - 0x0Du32) >> 1) : -1;
+    }
+
+    /// @brief Take a word that was read from `pointer`. Returns interrupts to request.
+    pub fn accept(self: &mut Self, n: i64, word: u32) -> u32 {
+        self.channels[n].wanted = false;
+        self.channels[n].pointer += 2u32;
+        if self.channels[n].left == 1u32 {
+            self.channels[n].left = self.channels[n].length;
+            self.channels[n].pointer = self.channels[n].location;
+            self.channels[n].repeated = true;
+        } else {
+            self.channels[n].left = (self.channels[n].left - 1u32) & 0xFFFFu32;
+        }
+        if self.channels[n].state == 1u32 {
+            // Software can now set the location and length of the next sample.
+            self.channels[n].next = word;
+            self.channels[n].wanted = true;
+            self.channels[n].state = 5u32;
+            return 0x80u32 << u32(n);
+        }
+        if self.channels[n].state == 5u32 {
+            self.start_word(n);
+        }
+        self.channels[n].next = word;
+        return 0u32;
+    }
+
+    // ---- playing ----
+
+    fn modulates_volume(self: &Self, n: i64) -> bool {
+        return ((self.modulation >> u32(n)) & 1u32) != 0u32;
+    }
+
+    fn modulates_period(self: &Self, n: i64) -> bool {
+        return ((self.modulation >> u32(n + 4)) & 1u32) != 0u32;
+    }
+
+    fn period_clocks(self: &Self, n: i64) -> i64 {
+        let period: u32 = self.channels[n].period;
+        return i64(period == 0u32 ? 65536u32 : period) * 65536;
+    }
+
+    fn signed_byte(value: u32) -> i64 {
+        return i64((value & 255u32) ^ 128u32) - 128;
+    }
+
+    fn start_word(self: &mut Self, n: i64) -> void {
+        self.channels[n].word = self.channels[n].next;
+        self.channels[n].sample = Paula::signed_byte(self.channels[n].word >> 8);
+        self.channels[n].timer = self.period_clocks(n);
+        self.channels[n].state = 2u32;
+        if self.modulates_volume(n) && n < 3 {
+            self.set_volume(n + 1, self.channels[n].word);
+        }
+    }
+
+    // Ask for the word after this one. Returns the interrupt if the sample starts again.
+    fn want_word(self: &mut Self, n: i64) -> u32 {
+        self.channels[n].wanted = true;
+        let repeated: bool = self.channels[n].repeated;
+        self.channels[n].repeated = false;
+        return repeated ? 0x80u32 << u32(n) : 0u32;
+    }
+
+    fn play_next(self: &mut Self, n: i64) -> u32 {
+        self.start_word(n);
+        if !self.channels[n].enabled {
+            // The CPU supplies the words.
+            return 0x80u32 << u32(n);
+        }
+        return self.modulates_volume(n) || !self.modulates_period(n) ? self.want_word(n) : 0u32;
+    }
+
+    // A byte has been played.
+    fn byte_done(self: &mut Self, n: i64, pending: u32) -> u32 {
+        if self.channels[n].state == 2u32 {
+            self.channels[n].sample = Paula::signed_byte(self.channels[n].word);
+            self.channels[n].timer = self.period_clocks(n);
+            self.channels[n].state = 3u32;
+            if self.modulates_period(n) {
+                if n < 3 {
+                    self.channels[n + 1].period = self.channels[n].next;
+                }
+                return self.channels[n].enabled ? self.want_word(n) : 0u32;
+            }
+            return 0u32;
+        }
+        if self.channels[n].enabled || (pending & (0x80u32 << u32(n))) == 0u32 {
+            return self.play_next(n);
+        }
+        // Without DMA and with the last interrupt unanswered, the channel stops.
+        self.channels[n].state = 0u32;
+        return 0u32;
+    }
+
+    fn finish_frame(self: &mut Self) -> void {
+        let at: i64 = (self.made & 8191) * 5;
+        // Full scale is a sample of 128 at volume 64.
+        let scale: f64 = 1.0 / (f64(self.frame_clocks) * 8192.0);
+        var n: i64 = 0;
+        unsafe {
+            while n < 4 {
+                self.frames[at + n] = f32(f64(self.channels[n].sum) * scale);
+                self.channels[n].sum = 0;
+                n += 1;
+            }
+            self.frames[at + 4] = self.led ? f32(1.0) : f32(0.0);
+        }
+        self.made += 1;
+        self.frame_left = self.frame_clocks;
+    }
+
+    /// @brief Play for `clocks` colour clocks. `pending` is INTREQ. Returns interrupts to
+    /// request.
+    pub fn run(self: &mut Self, clocks: i64, pending: u32) -> u32 {
+        var time: i64 = clocks * self.pace;
+        var interrupts: u32 = 0u32;
+        while time > 0 {
+            var step: i64 = time < self.frame_left ? time : self.frame_left;
+            var n: i64 = 0;
+            while n < 4 {
+                if (self.channels[n].state & 2u32) != 0u32 && self.channels[n].timer < step {
+                    step = self.channels[n].timer;
+                }
+                n += 1;
+            }
+            time -= step;
+            self.frame_left -= step;
+            n = 0;
+            while n < 4 {
+                // A channel that modulates another one is silent.
+                if ((self.modulation >> u32(n)) & 0x11u32) == 0u32 {
+                    self.channels[n].sum += self.channels[n].sample * i64(self.channels[n].volume) * step;
+                }
+                if (self.channels[n].state & 2u32) != 0u32 {
+                    self.channels[n].timer -= step;
+                    if self.channels[n].timer == 0 {
+                        interrupts = interrupts | self.byte_done(n, pending | interrupts);
+                    }
+                }
+                n += 1;
+            }
+            if self.frame_left == 0 {
+                self.finish_frame();
+            }
+        }
+        return interrupts;
+    }
+}

@@ -14,9 +14,11 @@ For macOS on Apple Silicon. Implemented so far:
 - mouse, keyboard, and a joystick from a game controller or the arrow keys
 - floppy drives DF0 to DF3, reading 880 KB ADF images (write protected)
 - `mla500cli`, which changes disks, plugs in joysticks and so on while the machine runs
+- Paula's four sound channels, with DMA, modulation and the LED filter, played through the Core
+  Audio HAL about 10 to 15 ms after they are made
 - a window locked to the display's refresh, with a tube TV filter
 
-There is no sound yet. Kickstart 1.3 boots AmigaDOS disks.
+Kickstart 1.3 boots AmigaDOS disks.
 
 ## Build
 
@@ -83,6 +85,22 @@ is a socket file that only your user can open, so nothing is reachable from the 
 `--headless` runs `mla500` without a window. To run two at once, give each its own `--socket PATH`,
 for both programs.
 
+### Sound
+
+- `--volume 0-100`, and `--stereo 0-100`: 100 separates left and right completely, as an A500
+  does, 0 is mono, and 70 is the default. `--no-sound` turns sound off.
+- `--audio-buffer FRAMES` sets the hardware buffer: 64 frames (1.3 ms) unless changed. Smaller
+  means less delay, larger is safer on a busy computer.
+- `mla500cli set volume 50`, `set stereo 100` and `channel 2 0` (silences one of the channels
+  0 to 3) work while the machine runs.
+- With `--sync display`, music plays 20% faster on a 60 Hz display, like PAL games on an NTSC
+  Amiga, but at its true pitch.
+- `--stats` shows how much sound is waiting and whether there were gaps.
+
+A four-channel processor written in mlang mixes Paula's channels inside the HAL callback of
+`std::audio`. The machine runs in slices of a millisecond, so its sound is made just before it is
+needed.
+
 ### Motion
 
 - `--sync display` (default) shows every Amiga frame for the same number of refreshes, so
@@ -125,6 +143,7 @@ builds and tests every pull request and `main`.
   sprites; floppy drive; input devices
 - `src/m68k/`: 68000 state and exceptions, addressing modes, arithmetic, decoding
 - `src/video/`: window, Metal filter shader and frame pacing
+- `src/audio/`: the four-channel processor and the sound output
 - `src/control/`: commands, and the socket between the two programs
 - `src/main.mla`, `src/emulator.mla`: `mla500` options and main loop; `src/cli.mla`: `mla500cli`
 - `src/demo.mla`: the built-in demo

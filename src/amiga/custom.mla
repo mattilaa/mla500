@@ -4,8 +4,7 @@
 ///
 /// A raster line is 227 colour clocks (two CPU cycles each), and the chip bus serves one
 /// access per colour clock. `tick` runs one: a DMA slot, then four high resolution pixels.
-/// `slot_taken` tells the CPU which slots it has to wait for. Audio DMA is
-/// not emulated yet.
+/// `slot_taken` tells the CPU which slots it has to wait for.
 ///
 /// Pictures are 720 x 288 pixels per field, 0xAARRGGBB, starting 20 low resolution pixels
 /// left of and 19 lines above a standard display window. Low resolution pixels are doubled.
@@ -15,11 +14,13 @@ mod amiga::blitter;
 mod amiga::floppy;
 mod amiga::sprites;
 mod amiga::input;
+mod amiga::paula;
 use amiga::sys::*;
 use amiga::blitter::*;
 use amiga::floppy::*;
 use amiga::sprites::*;
 use amiga::input::*;
+use amiga::paula::*;
 
 pub struct Custom {
     var regs: fixedarray<u16, 256>;
@@ -49,6 +50,7 @@ pub struct Custom {
     var disk: Floppy;
     var sprites: Sprites;
     var input: Input;
+    var paula: Paula;
     // CLXDAT: collisions since it was last read.
     var collisions: u32;
 
@@ -77,6 +79,7 @@ impl Custom {
         self.blit.power_on(chip);
         self.disk.power_on();
         self.input.power_on();
+        self.paula.power_on();
         unsafe {
             self.picture = ptr_from_address<u32>(ptr_address(alloc_bytes(720 * 288 * 4)));
             self.shown = ptr_from_address<u32>(ptr_address(alloc_bytes(720 * 288 * 4)));
@@ -100,6 +103,7 @@ impl Custom {
         self.blit.reset();
         self.disk.reset();
         self.sprites.reset();
+        self.paula.reset();
         k = 0;
         while k < 32 {
             self.set_color(k, 0u32);
@@ -190,6 +194,12 @@ impl Custom {
         unlikely if self.disk.active {
             self.run_disk(h);
         }
+        if h >= 0x0Du32 && h <= 0x13u32 {
+            self.fetch_sound(h);
+        }
+        if (h & 7u32) == 7u32 {
+            self.play_sound(8);
+        }
         let plane: u32 = self.plane_slot(h);
         if plane != 0u32 {
             self.fetch_plane(plane, h);
@@ -205,6 +215,7 @@ impl Custom {
             return 0u32;
         }
         self.h = 0u32;
+        self.play_sound(3);
         return self.next_line() ? 2u32 : 1u32;
     }
 
@@ -281,6 +292,25 @@ impl Custom {
                 && ((planes & 0x2Au32) == 0u32 || pair < ((order >> 3) & 7u32));
         }
         return planes == 0u32 || pair < ((order >> 3) & 7u32);
+    }
+
+    // ---- sound ----
+
+    fn fetch_sound(self: &mut Self, h: u32) -> void {
+        let n: i64 = Paula::slot(h);
+        if n >= 0 && self.paula.channels[n].wanted {
+            let asked: u32 = self.paula.accept(n, self.chip_word(self.paula.channels[n].pointer));
+            if asked != 0u32 {
+                self.request_interrupt(asked);
+            }
+        }
+    }
+
+    fn play_sound(self: &mut Self, clocks: i64) -> void {
+        let asked: u32 = self.paula.run(clocks, self.intreq);
+        unlikely if asked != 0u32 {
+            self.request_interrupt(asked);
+        }
     }
 
     // ---- disk ----
@@ -607,6 +637,10 @@ impl Custom {
         if self.plane_slot(h) != 0u32 || (self.disk.wants_slot(h) && self.disk_enabled()) {
             return true;
         }
+        let voice: i64 = Paula::slot(h);
+        if voice >= 0 && self.paula.channels[voice].wanted {
+            return true;
+        }
         let sprite: i64 = Sprites::slot(h);
         if sprite >= 0 && self.sprites_enabled() && self.sprites.fetch_kind(sprite, self.line) != 0u32 {
             return true;
@@ -680,8 +714,13 @@ impl Custom {
             case 0x096u32: {
                 self.regs[index] = u16(self.set_clear(u32(self.regs[index]), value));
                 self.update_fetch();
+                let control: u32 = u32(self.regs[index]);
+                self.paula.set_dma((control & 0x0200u32) != 0u32 ? control & 15u32 : 0u32);
             }
-            case 0x09Eu32: { self.regs[index] = u16(self.set_clear(u32(self.regs[index]), value)); }
+            case 0x09Eu32: {
+                self.regs[index] = u16(self.set_clear(u32(self.regs[index]), value));
+                self.paula.modulation = u32(self.regs[index]) & 255u32;
+            }
             case 0x09Au32: {
                 self.intena = self.set_clear(self.intena, value);
                 self.update_ipl();
@@ -701,6 +740,12 @@ impl Custom {
                 self.regs[index] = u16(value);
                 if reg >= 0x040u32 && reg < 0x080u32 {
                     self.blit.write(reg, value);
+                }
+                if reg >= 0x0A0u32 && reg < 0x0E0u32 {
+                    let asked: u32 = self.paula.write(i64((reg - 0x0A0u32) >> 4), (reg >> 1) & 7u32, value);
+                    if asked != 0u32 {
+                        self.request_interrupt(asked);
+                    }
                 }
                 if reg >= 0x180u32 && reg < 0x1C0u32 {
                     self.set_color(index - 0xC0, value & 0xFFFu32);

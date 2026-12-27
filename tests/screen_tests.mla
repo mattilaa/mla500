@@ -223,5 +223,8 @@ fn test_window_events_reach_the_machine() -> void {
         s.push_event(0x401u32, 6, 0x0101u32, 0u32);
         s.poll(&mut input);
         expect_true(input.mouse_left);
+        s.mouse_dx = f32(150.5);
+        s.poll(&mut input);
+        expect_eq_i64(150, input.coming_x);
     }
 }

@@ -11,6 +11,8 @@ mod amiga::input;
 mod m68k::cpu;
 mod video::screen;
 mod control::words;
+mod audio::mixer;
+mod audio::sound;
 mod machine;
 use std::strbuf::len;
 use std::strbuf::byte_at;
@@ -22,6 +24,8 @@ use amiga::input::*;
 use m68k::cpu::*;
 use video::screen::*;
 use control::words::*;
+use audio::mixer::*;
+use audio::sound::*;
 use machine::*;
 
 impl Machine {
@@ -283,9 +287,30 @@ impl Machine {
             screen.look.filter = filter;
             return "ok";
         }
+        if same_text(verb, "set") && (same_text(word(request, 1), "volume") || same_text(word(request, 1), "stereo")) {
+            let percent: i64 = whole_number(word(request, 2), 0, 100);
+            if percent < 0 {
+                return format!("error: {} must be a whole number from 0 to 100", word(request, 1));
+            }
+            if same_text(word(request, 1), "volume") {
+                self.sound.mixer.set_volume(f64(percent) / 100.0);
+            } else {
+                self.sound.mixer.set_separation(f64(percent) / 100.0);
+            }
+            return "ok";
+        }
+        if same_text(verb, "channel") {
+            let channel: i64 = whole_number(word(request, 1), 0, 3);
+            let percent: i64 = whole_number(word(request, 2), 0, 100);
+            if channel < 0 || percent < 0 {
+                return "error: use channel 0-3 LEVEL, with a level from 0 to 100";
+            }
+            self.sound.mixer.set_level(channel, f64(percent) / 100.0);
+            return "ok";
+        }
         if same_text(verb, "set") {
             return screen.look.set(word(request, 1), word(request, 2)) ? "ok"
-                : "error: use set NAME VALUE with scanlines, curvature, mask, glow, softness or vignette (0-100), brightness (50-200) or mouse-speed (10-400)";
+                : "error: use set NAME VALUE with scanlines, curvature, mask, glow, softness, vignette, volume or stereo (0-100), brightness (50-200) or mouse-speed (10-400)";
         }
         if same_text(verb, "fullscreen") {
             if same_text(word(request, 1), "on") != screen.fullscreen {

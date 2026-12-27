@@ -142,6 +142,7 @@ impl Bus {
                 }
                 self.sync_cias();
                 self.cia_b.tod_pulse();
+                self.custom.input.roll_mouse();
                 let key: i32 = self.custom.input.next_key();
                 if key >= 0 {
                     // The keyboard fills the serial data register of CIA-A.
@@ -357,6 +358,8 @@ impl Bus {
                     self.custom.input.acknowledge();
                 }
                 self.update_overlay();
+                // Port A bit 1 low: bright power LED, and the sound filter on.
+                self.custom.paula.led = (self.cia_a.port(0) & 2u32) == 0u32;
             }
             self.custom.set_cia_lines(self.cia_a.irq(), self.cia_b.irq());
             self.schedule();

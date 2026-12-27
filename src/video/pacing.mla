@@ -67,6 +67,20 @@ impl Pacer {
         return count;
     }
 
+    /// @brief `count` refreshes went by without a new picture. The machine catches up,
+    /// unless it is locked: then it runs slower, and motion stays even.
+    pub fn missed(self: &mut Self, count: i64) -> void {
+        if !self.locked {
+            self.phase += Pacer::pal_rate() / self.refresh * f64(count);
+        }
+    }
+
+    /// @brief How much of the frame after those of `next` to run before the next refresh.
+    /// Spreading the work keeps the delay of sound and input small.
+    pub fn part(self: &Self) -> f64 {
+        return self.locked ? f64(self.repeats - 1 - self.left) / f64(self.repeats) : self.phase;
+    }
+
     /// @brief Share of the newest frame in this refresh; the rest is the one before it.
     pub fn weight(self: &Self) -> f64 {
         let span: f64 = Pacer::pal_rate() / self.refresh;
