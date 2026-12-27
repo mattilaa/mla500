@@ -4,8 +4,8 @@
 ///
 /// A raster line is 227 colour clocks (two CPU cycles each), and the chip bus serves one
 /// access per colour clock. `tick` runs one: a DMA slot, then four high resolution pixels.
-/// `slot_taken` tells the CPU which slots it has to wait for. Audio and
-/// sprite DMA are not emulated yet.
+/// `slot_taken` tells the CPU which slots it has to wait for. Audio DMA is
+/// not emulated yet.
 ///
 /// Pictures are 720 x 288 pixels per field, 0xAARRGGBB, starting 20 low resolution pixels
 /// left of and 19 lines above a standard display window. Low resolution pixels are doubled.
@@ -13,9 +13,13 @@
 mod amiga::sys;
 mod amiga::blitter;
 mod amiga::floppy;
+mod amiga::sprites;
+mod amiga::input;
 use amiga::sys::*;
 use amiga::blitter::*;
 use amiga::floppy::*;
+use amiga::sprites::*;
+use amiga::input::*;
 
 pub struct Custom {
     var regs: fixedarray<u16, 256>;
@@ -43,6 +47,10 @@ pub struct Custom {
     var cpu_slot: bool;
     var blit: Blitter;
     var disk: Floppy;
+    var sprites: Sprites;
+    var input: Input;
+    // CLXDAT: collisions since it was last read.
+    var collisions: u32;
 
     // Copper: 0 stopped, 1 fetching the first word, 2 the second, 3 waiting, 4 waking up.
     var copper_state: u32;
@@ -90,6 +98,7 @@ impl Custom {
         self.copper_state = 0u32;
         self.blit.reset();
         self.disk.reset();
+        self.sprites.reset();
         k = 0;
         while k < 32 {
             self.set_color(k, 0u32);
@@ -186,6 +195,9 @@ impl Custom {
         } else if self.copper_state != 0u32 && (h & 1u32) == 0u32 && h != 0xE2u32 {
             self.run_copper(h);
         }
+        if h >= 0x15u32 && h <= 0x33u32 && plane == 0u32 {
+            self.run_sprites(h);
+        }
         self.draw(h);
         self.h = h + 1u32;
         if h < 226u32 {
@@ -204,6 +216,70 @@ impl Custom {
 
     fn long_register(self: &Self, reg: i64) -> u32 {
         return (u32(self.regs[reg / 2]) << 16) | u32(self.regs[reg / 2 + 1]);
+    }
+
+    // ---- sprites ----
+
+    fn sprites_enabled(self: &Self) -> bool {
+        return (self.regs[0x096 / 2] & 0x0220u16) == 0x0220u16;
+    }
+
+    fn run_sprites(self: &mut Self, h: u32) -> void {
+        let n: i64 = Sprites::slot(h);
+        if n < 0 || !self.sprites_enabled() {
+            return;
+        }
+        let kind: u32 = self.sprites.fetch_kind(n, self.line);
+        if kind != 0u32 {
+            let word: u32 = self.chip_word(self.sprites.pointers[n]);
+            self.sprites.accept(n, kind, ((h - 0x15u32) & 2u32) != 0u32, word);
+        }
+    }
+
+    // Record which of the enabled objects overlap in a pixel.
+    fn collide(self: &mut Self, planes: u32, sprites: u32) -> void {
+        let control: u32 = u32(self.regs[0x098 / 2]);
+        let differs: u32 = (planes ^ control) & (control >> 6) & 63u32;
+        let odd: bool = (differs & 0x15u32) == 0u32;
+        let even: bool = (differs & 0x2Au32) == 0u32;
+        if odd && even {
+            self.collisions = self.collisions | 1u32;
+        }
+        if sprites == 0u32 {
+            return;
+        }
+        // Pairs with a visible pixel. The odd sprite counts only if CLXCON says so.
+        var pairs: u32 = 0u32;
+        var k: u32 = 0u32;
+        while k < 4u32 {
+            let both: u32 = (sprites >> (k * 4u32)) & 15u32;
+            if (both & 3u32) != 0u32 || (both > 3u32 && ((control >> (12u32 + k)) & 1u32) != 0u32) {
+                pairs = pairs | (1u32 << k);
+            }
+            k += 1u32;
+        }
+        var hits: u32 = (odd ? pairs << 1 : 0u32) | (even ? pairs << 5 : 0u32);
+        if (pairs & 1u32) != 0u32 {
+            hits = hits | ((pairs & 14u32) << 8);
+        }
+        if (pairs & 2u32) != 0u32 {
+            hits = hits | ((pairs & 12u32) << 10);
+        }
+        if (pairs & 12u32) == 12u32 {
+            hits = hits | 0x4000u32;
+        }
+        self.collisions = self.collisions | hits;
+    }
+
+    // Whether sprite pair `pair` is in front of the playfields in a pixel. BPLCON2 says how
+    // many pairs are in front of each; a single playfield counts as the second.
+    fn sprite_in_front(self: &Self, planes: u32, control: u32, pair: u32) -> bool {
+        let order: u32 = u32(self.regs[0x104 / 2]);
+        if (control & 0x0400u32) != 0u32 {
+            return ((planes & 0x15u32) == 0u32 || pair < (order & 7u32))
+                && ((planes & 0x2Au32) == 0u32 || pair < ((order >> 3) & 7u32));
+        }
+        return planes == 0u32 || pair < ((order >> 3) & 7u32);
     }
 
     // ---- disk ----
@@ -417,14 +493,24 @@ impl Custom {
         let out: i64 = i64(row - 25u32) * 720;
         // Alpha FE marks low resolution pixels, for filters that work on whole pixels.
         let mark: u32 = (control & 0x8000u32) != 0u32 ? 0xFFFFFFFFu32 : 0xFEFFFFFFu32;
+        var sprites: u32 = 0u32;
+        var front: u32 = 0u32;
         var k: u32 = 0u32;
         while k < 4u32 {
+            if (k & 1u32) == 0u32 && !self.sprites.idle() {
+                sprites = self.sprites.next_pixel((x + k) >> 1);
+                front = sprites == 0u32 ? 0u32 : self.sprites.front(sprites);
+            }
             // Pixels past the end of the line were stored past it too.
             let at: i64 = i64(x + k);
             let planes: u32 = self.take_ahead(at);
             var color: u32 = self.colors[0];
             if self.in_lines && x + k >= left && x + k < right {
                 color = self.pixel_color(planes, control, (k & 1u32) == 0u32);
+                self.collide(planes, sprites);
+                if front != 0u32 && self.sprite_in_front(planes, control, front >> 8) {
+                    color = self.colors[i64(front & 31u32)];
+                }
             } else {
                 self.held = color;
             }
@@ -520,6 +606,10 @@ impl Custom {
         if self.plane_slot(h) != 0u32 || (self.disk.wants_slot(h) && self.disk_enabled()) {
             return true;
         }
+        let sprite: i64 = Sprites::slot(h);
+        if sprite >= 0 && self.sprites_enabled() && self.sprites.fetch_kind(sprite, self.line) != 0u32 {
+            return true;
+        }
         // The copper has priority over the CPU on even clocks while it fetches.
         return (h & 1u32) == 0u32 && (self.copper_state == 1u32 || self.copper_state == 2u32)
             && self.copper_enabled();
@@ -539,6 +629,16 @@ impl Custom {
                 return (self.long_frame ? 0x8000u32 : 0u32) | (self.line >> 8);
             }
             case 0x006u32: { return ((self.line & 255u32) << 8) | h; } // VHPOSR
+            case 0x00Au32: { return self.input.port(false); } // JOY0DAT
+            case 0x00Cu32: { return self.input.port(true); } // JOY1DAT
+            case 0x00Eu32: { // CLXDAT
+                let value: u32 = self.collisions | 0x8000u32;
+                self.collisions = 0u32;
+                return value;
+            }
+            case 0x012u32: { return 0u32; } // POT0DAT
+            case 0x014u32: { return 0u32; } // POT1DAT
+            case 0x016u32: { return self.input.buttons(); } // POTGOR
             case 0x010u32: { return u32(self.regs[0x09E / 2]); } // ADKCONR
             case 0x01Au32: { return self.disk.read_byte(self.disk_enabled()); } // DSKBYTR
             case 0x01Cu32: { return self.intena; } // INTENAR
@@ -589,6 +689,7 @@ impl Custom {
                 self.intreq = self.set_clear(self.intreq, value);
                 self.update_ipl();
             }
+            case 0x036u32: { self.input.preset(value); } // JOYTEST
             case 0x088u32: { self.copper_jump(0x080); } // COPJMP1
             case 0x08Au32: { self.copper_jump(0x084); } // COPJMP2
             case 0x110u32: { // BPL1DAT
@@ -602,6 +703,15 @@ impl Custom {
                 }
                 if reg >= 0x180u32 && reg < 0x1C0u32 {
                     self.set_color(index - 0xC0, value & 0xFFFu32);
+                }
+                if reg >= 0x120u32 && reg < 0x140u32 {
+                    let n: i64 = i64((reg - 0x120u32) >> 2);
+                    let old: u32 = self.sprites.pointers[n];
+                    self.sprites.pointers[n] = (reg & 2u32) == 0u32 ? (value << 16) | (old & 0xFFFFu32)
+                                                                   : (old & 0xFFFF0000u32) | (value & 0xFFFEu32);
+                }
+                if reg >= 0x140u32 && reg < 0x180u32 {
+                    self.sprites.write(i64((reg - 0x140u32) >> 3), (reg >> 1) & 3u32, value);
                 }
                 if reg >= 0x0E0u32 && reg < 0x0F8u32 {
                     let plane: i64 = i64((reg - 0x0E0u32) >> 2);

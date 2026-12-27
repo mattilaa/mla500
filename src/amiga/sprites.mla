@@ -1,0 +1,132 @@
+/// \file sprites.mla
+/// \brief The eight hardware sprites: DMA state, shift registers, attached pairs and pixels.
+
+pub struct Sprites {
+    // Per sprite: SPRxPT, SPRxPOS, SPRxCTL, SPRxDATA and SPRxDATB.
+    var pointers: fixedarray<u32, 8>;
+    var pos: fixedarray<u32, 8>;
+    var ctl: fixedarray<u32, 8>;
+    var data_a: fixedarray<u32, 8>;
+    var data_b: fixedarray<u32, 8>;
+    // Pixels being shifted out, from bit 15.
+    var shift_a: fixedarray<u32, 8>;
+    var shift_b: fixedarray<u32, 8>;
+    // One bit per sprite: fetching data lines, ready to be shown, and being shown.
+    var fetching: u32;
+    var armed: u32;
+    var showing: u32;
+};
+
+impl Sprites {
+    pub fn reset(self: &mut Self) -> void {
+        self.fetching = 0u32;
+        self.armed = 0u32;
+        self.showing = 0u32;
+    }
+
+    /// @brief Sprite whose DMA slot is colour clock `h`, or -1. Each has two, from 15 hex.
+    pub fn slot(h: u32) -> i64 {
+        if h < 0x15u32 || h > 0x33u32 || (h & 1u32) == 0u32 {
+            return -1;
+        }
+        return i64((h - 0x15u32) >> 2);
+    }
+
+    /// @brief What sprite `n` fetches in `line`: 0 nothing, 1 control words, 2 data.
+    pub fn fetch_kind(self: &Self, n: i64, line: u32) -> u32 {
+        if line < 25u32 {
+            return 0u32;
+        }
+        let ctl: u32 = self.ctl[n];
+        let stop: u32 = (ctl >> 8) | ((ctl & 2u32) << 7);
+        // The first line after the vertical blank always loads the control words.
+        if line == 25u32 || line == stop {
+            return 1u32;
+        }
+        let start: u32 = (self.pos[n] >> 8) | ((ctl & 4u32) << 6);
+        let going: bool = ((self.fetching >> u32(n)) & 1u32) != 0u32;
+        return (line == start || going) ? 2u32 : 0u32;
+    }
+
+    /// @brief Store a fetched word; `later` tells which of the two it is.
+    pub fn accept(self: &mut Self, n: i64, kind: u32, later: bool, word: u32) -> void {
+        self.pointers[n] += 2u32;
+        let mark: u32 = 1u32 << u32(n);
+        if kind == 1u32 {
+            self.write(n, later ? 1u32 : 0u32, word);
+            self.fetching = self.fetching & ~mark;
+        } else {
+            self.write(n, later ? 3u32 : 2u32, word);
+            self.fetching = self.fetching | mark;
+        }
+    }
+
+    /// @brief Write SPRxPOS, CTL, DATA or DATB (0-3).
+    pub fn write(self: &mut Self, n: i64, which: u32, value: u32) -> void {
+        let mark: u32 = 1u32 << u32(n);
+        switch which {
+            case 0u32: { self.pos[n] = value; }
+            case 1u32: {
+                self.ctl[n] = value;
+                self.armed = self.armed & ~mark;
+            }
+            case 2u32: {
+                self.data_a[n] = value;
+                self.armed = self.armed | mark;
+            }
+            default: { self.data_b[n] = value; }
+        }
+    }
+
+    pub fn idle(self: &Self) -> bool {
+        return (self.armed | self.showing) == 0u32;
+    }
+
+    /// @brief Advance to low resolution pixel `x` and return all sprites' pixels, two bits
+    /// each from sprite 0 up.
+    pub fn next_pixel(self: &mut Self, x: u32) -> u32 {
+        var out: u32 = 0u32;
+        var n: i64 = 0;
+        while n < 8 {
+            let mark: u32 = 1u32 << u32(n);
+            // A sprite comes out one pixel after its position.
+            if (self.armed & mark) != 0u32
+                && ((self.pos[n] & 255u32) << 1 | (self.ctl[n] & 1u32)) + 1u32 == x {
+                self.shift_a[n] = self.data_a[n];
+                self.shift_b[n] = self.data_b[n];
+                self.showing = self.showing | mark;
+            }
+            if (self.showing & mark) != 0u32 {
+                let a: u32 = self.shift_a[n];
+                let b: u32 = self.shift_b[n];
+                out = out | ((((a >> 15) & 1u32) | ((b >> 14) & 2u32)) << u32(n * 2));
+                self.shift_a[n] = (a << 1) & 0xFFFFu32;
+                self.shift_b[n] = (b << 1) & 0xFFFFu32;
+                if (self.shift_a[n] | self.shift_b[n]) == 0u32 {
+                    self.showing = self.showing & ~mark;
+                }
+            }
+            n += 1;
+        }
+        return out;
+    }
+
+    /// @brief Colour register (17-31) of the frontmost sprite pixel in `pixels`, with its
+    /// pair (0-3) in bits 8 and up, or 0 if all are transparent.
+    pub fn front(self: &Self, pixels: u32) -> u32 {
+        var pair: u32 = 0u32;
+        while pair < 4u32 {
+            let both: u32 = (pixels >> (pair * 4u32)) & 15u32;
+            if both != 0u32 {
+                // An attached pair makes one sprite with fifteen colours.
+                if (self.ctl[i64(pair * 2u32 + 1u32)] & 0x80u32) != 0u32 {
+                    return (pair << 8) | 16u32 | both;
+                }
+                let one: u32 = (both & 3u32) != 0u32 ? both & 3u32 : both >> 2;
+                return (pair << 8) | 16u32 | (pair * 4u32) | one;
+            }
+            pair += 1u32;
+        }
+        return 0u32;
+    }
+}

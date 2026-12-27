@@ -1,7 +1,8 @@
 # Unit tests (#[test] functions). ctest compiles and runs each in its own directory.
 # -O0 compiles several times faster and checks narrow_cast; the vectors below cover the
 # optimized build.
-foreach(name bus_tests blitter_tests chip_tests cpu_tests display_tests floppy_tests pacing_tests screen_tests)
+foreach(name bus_tests blitter_tests chip_tests cpu_tests display_tests floppy_tests
+        input_tests pacing_tests screen_tests sprite_tests)
     set(workdir "${CMAKE_BINARY_DIR}/run/${name}")
     file(MAKE_DIRECTORY "${workdir}")
     set(flags)

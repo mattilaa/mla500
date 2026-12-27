@@ -7,6 +7,8 @@ mod amiga::sys;
 mod amiga::bus;
 mod amiga::custom;
 mod amiga::floppy;
+mod amiga::input;
+mod video::keys;
 mod demo;
 mod video::pacing;
 mod video::shader;
@@ -22,6 +24,7 @@ use std::strbuf::byte_at;
 use amiga::sys::*;
 use amiga::bus::*;
 use amiga::floppy::*;
+use amiga::input::*;
 use demo::*;
 use video::pacing::*;
 use video::screen::*;
@@ -142,7 +145,18 @@ impl Machine {
         var busy: i64 = 0;
         var since: i64 = monotonic_ns();
         while screen.open && !self.cpu.halted {
-            screen.poll();
+            screen.poll(&mut self.cpu.bus.custom.input);
+            if screen.reset_wanted {
+                screen.reset_wanted = false;
+                self.cpu.reset();
+            }
+            if len(screen.dropped) > 0 {
+                let trouble: str8 = self.cpu.bus.custom.disk.insert(screen.dropped);
+                if len(trouble) > 0 {
+                    eprintln!("error: {}: {}", screen.dropped, trouble);
+                }
+                screen.dropped = "";
+            }
             let begin: i64 = monotonic_ns();
             var count: i64 = pacer.next();
             while count > 0 {
@@ -182,7 +196,7 @@ impl Machine {
 
 fn main(argc: i32, args: list<str8>) -> i32 {
     static_assert!(macos!() && aarch64!());
-    var ap: ArgParser = ArgParser::new("mla500", "Amiga 500 emulator. In the window, Cmd-F toggles full screen and Cmd-T changes the filter.");
+    var ap: ArgParser = ArgParser::new("mla500", "Amiga 500 emulator. Left Cmd with F: full screen, T: next filter, G: release or capture the mouse, J: arrow keys as joystick, R: reset. Drop an ADF file on the window to change the disk.");
     ap.option("rom", "", "Kickstart ROM image, 256 KB or 512 KB", "");
     ap.option("df0", "", "Disk in the floppy drive, an 880 KB ADF image", "");
     ap.flag("demo", "", "Run the built-in scrolling demo instead of a ROM");
@@ -197,6 +211,8 @@ fn main(argc: i32, args: list<str8>) -> i32 {
     ap.option("softness", "", "crt: sideways blur, 0-100", "35");
     ap.option("vignette", "", "crt: darker corners, 0-100", "25");
     ap.option("brightness", "", "Brightness of any filter, 50-200", "100");
+    ap.option("mouse-speed", "", "Mouse speed, 10-400", "100");
+    ap.flag("arrows", "", "Use the arrow keys as a joystick, with right Alt or right Ctrl to fire");
     ap.option("screenshot", "", "Write a PNG file instead of opening a window", "");
     ap.option("frames", "", "Frames to run before the screenshot", "100");
     ap.option("height", "", "Height of the screenshot in pixels, 288-4320", "1152");
@@ -231,6 +247,9 @@ fn main(argc: i32, args: list<str8>) -> i32 {
     options.look.softness = options.percent("softness", r.get("softness"), 0, 100);
     options.look.vignette = options.percent("vignette", r.get("vignette"), 0, 100);
     options.look.brightness = options.percent("brightness", r.get("brightness"), 50, 200);
+    // At 100 the pointer moves half a low resolution pixel per point.
+    options.look.mouse_speed = options.percent("mouse-speed", r.get("mouse-speed"), 10, 400) * f32(0.5);
+    options.look.arrows = r.flag("arrows");
     let sync: str8 = r.get("sync");
     let lock: bool = eq(sync, "display") != 0;
     if !lock && eq(sync, "pal") == 0 && len(options.problem) == 0 {

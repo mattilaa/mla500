@@ -1,0 +1,94 @@
+/// \file input.mla
+/// \brief Mouse in port 1, joystick in port 2, and the keyboard's serial link to CIA-A.
+
+pub struct Input {
+    // Mouse counters: they wrap at 256, and software looks at the differences.
+    var mouse_x: u32;
+    var mouse_y: u32;
+    var mouse_left: bool;
+    var mouse_right: bool;
+    var mouse_middle: bool;
+    // Joystick: up 1, down 2, left 4, right 8, fire 16, second button 32.
+    var stick: u32;
+    // Key codes waiting to be sent, with bit 7 set for a release.
+    var keys: fixedarray<u8, 64>;
+    var first: i64;
+    var count: i64;
+    // Raster lines until the next key may be sent.
+    var wait: i64;
+    var handshake: bool;
+};
+
+impl Input {
+    /// @brief JOY0DAT (port 1) or JOY1DAT (port 2).
+    pub fn port(self: &Self, second: bool) -> u32 {
+        if !second {
+            return (self.mouse_y << 8) | self.mouse_x;
+        }
+        // The switches appear as counter bits: left and right directly, up and down as the
+        // exclusive or of two bits.
+        let up: u32 = self.stick & 1u32;
+        let down: u32 = (self.stick >> 1) & 1u32;
+        let left: u32 = (self.stick >> 2) & 1u32;
+        let right: u32 = (self.stick >> 3) & 1u32;
+        return (left << 9) | ((left ^ up) << 8) | (right << 1) | (right ^ down);
+    }
+
+    /// @brief POTGOR: the other buttons, active low.
+    pub fn buttons(self: &Self) -> u32 {
+        return 0x5500u32 & ~((self.mouse_right ? 0x0400u32 : 0u32) | (self.mouse_middle ? 0x0100u32 : 0u32)
+            | ((self.stick & 32u32) << 9));
+    }
+
+    /// @brief CIA-A port A bits pulled low: left mouse button 6, joystick fire 7.
+    pub fn pulled_low(self: &Self) -> u32 {
+        return (self.mouse_left ? 0x40u32 : 0u32) | ((self.stick & 16u32) << 3);
+    }
+
+    pub fn move_mouse(self: &mut Self, dx: i64, dy: i64) -> void {
+        self.mouse_x = (self.mouse_x + u32(dx)) & 255u32;
+        self.mouse_y = (self.mouse_y + u32(dy)) & 255u32;
+    }
+
+    /// @brief JOYTEST: preset the counters, except for their lowest two bits.
+    pub fn preset(self: &mut Self, value: u32) -> void {
+        self.mouse_x = (self.mouse_x & 3u32) | (value & 0xFCu32);
+        self.mouse_y = (self.mouse_y & 3u32) | ((value >> 8) & 0xFCu32);
+    }
+
+    /// @brief A key goes down or up. `code` is an Amiga raw key code (0-7F).
+    pub fn key(self: &mut Self, code: u32, down: bool) -> void {
+        if self.count < 64 {
+            self.keys[(self.first + self.count) & 63] = u8(code | (down ? 0u32 : 0x80u32));
+            self.count += 1;
+        }
+    }
+
+    /// @brief Call once per raster line. Returns the serial byte to deliver, or -1.
+    pub fn next_key(self: &mut Self) -> i32 {
+        if self.wait > 0 {
+            self.wait -= 1;
+            return -1;
+        }
+        if self.count == 0 {
+            return -1;
+        }
+        let code: u32 = u32(self.keys[self.first]);
+        self.first = (self.first + 1) & 63;
+        self.count -= 1;
+        // Without an answer the keyboard gives up after 143 ms.
+        self.wait = 2234;
+        self.handshake = true;
+        // Sent inverted, with the release bit last.
+        return i32(~((code << 1) | (code >> 7)) & 255u32);
+    }
+
+    /// @brief CIA-A pulls the serial line low to acknowledge a key. The next one follows
+    /// about a millisecond later.
+    pub fn acknowledge(self: &mut Self) -> void {
+        if self.handshake {
+            self.handshake = false;
+            self.wait = 16;
+        }
+    }
+}

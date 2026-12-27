@@ -1,0 +1,221 @@
+/// \file sprite_tests.mla
+/// \brief Sprites: position, DMA, attached pairs, priorities and collisions, by pixels.
+
+mod std::testing;
+mod amiga::bus;
+mod amiga::custom;
+mod amiga::sprites;
+use std::testing::*;
+use amiga::bus::*;
+use amiga::custom::*;
+use amiga::sprites::*;
+
+fn same(expected: u32, actual: u32) -> void {
+    expect_eq_i64(i64(expected), i64(actual));
+}
+
+fn reg(b: &mut Bus, offset: u32, value: u32) -> void {
+    b.poke16(0xDFF000u32 + offset, value);
+}
+
+fn words(b: &mut Bus, addr: u32, data: list<i32>) -> void {
+    var at: u32 = addr;
+    for word in data {
+        b.poke16(at, u32(word));
+        at += 2u32;
+    }
+}
+
+/// @brief Standard window. The copper points sprite n at 2000 + n * 100 and plane n at
+/// 4000 + n * 2800 in every frame. Sprites are empty and planes clear.
+fn machine() -> Bus {
+    var b: Bus = Bus::amiga(false);
+    b.poke16(0xBFE200u32, 3u32);
+    b.poke16(0xBFE000u32, 2u32);
+    var at: u32 = 0x1000u32;
+    var n: u32 = 0u32;
+    while n < 8u32 {
+        words(&mut b, at, [i32(0x120u32 + n * 4u32), 0, i32(0x122u32 + n * 4u32), i32(0x2000u32 + n * 0x100u32)]);
+        at += 8u32;
+        n += 1u32;
+    }
+    n = 0u32;
+    while n < 4u32 {
+        words(&mut b, at, [i32(0x0E0u32 + n * 4u32), 0, i32(0x0E2u32 + n * 4u32), i32(0x4000u32 + n * 0x2800u32)]);
+        at += 8u32;
+        n += 1u32;
+    }
+    words(&mut b, at, [0xFFFF, 0xFFFE]);
+    reg(&mut b, 0x082u32, 0x1000u32);
+    reg(&mut b, 0x08Eu32, 0x2C81u32);
+    reg(&mut b, 0x090u32, 0x2CC1u32);
+    reg(&mut b, 0x092u32, 0x0038u32);
+    reg(&mut b, 0x094u32, 0x00D0u32);
+    // Colour n is 00n for the planes; sprite colours 17-31 are n00.
+    n = 0u32;
+    while n < 32u32 {
+        reg(&mut b, 0x180u32 + n * 2u32, n < 16u32 ? n : (n - 16u32) << 8);
+        n += 1u32;
+    }
+    reg(&mut b, 0x096u32, 0x83A0u32);
+    return b;
+}
+
+// Control words for a sprite at (x, y) in the window, `height` lines tall.
+fn place(b: &mut Bus, n: u32, x: u32, y: u32, height: u32, attached: u32) -> void {
+    let h: u32 = x + 0x80u32;
+    let v: u32 = y + 0x2Cu32;
+    let end: u32 = v + height;
+    b.poke16(0x2000u32 + n * 0x100u32, ((v & 255u32) << 8) | (h >> 1));
+    b.poke16(0x2002u32 + n * 0x100u32, ((end & 255u32) << 8) | attached | ((v >> 8) << 2) | ((end >> 8) << 1) | (h & 1u32));
+}
+
+fn frames(b: &mut Bus, count: i64) -> void {
+    let end: i64 = b.custom.frames + count;
+    while b.custom.frames < end {
+        b.idle(2u32);
+    }
+}
+
+/// @brief Colour at low resolution pixel (x, y) of the window.
+fn pixel(b: &Bus, x: i64, y: i64) -> u32 {
+    unsafe {
+        return b.custom.shown[(y + 19) * 720 + 40 + x * 2] & 0xFFFFFFu32;
+    }
+}
+
+#[test]
+fn test_position_and_colors() -> void {
+    var b: Bus = machine();
+    place(&mut b, 0u32, 0u32, 10u32, 2u32, 0u32);
+    words(&mut b, 0x2004u32, [0xC001, 0xA000, 0x0000, 0x8000, 0, 0]);
+    place(&mut b, 7u32, 301u32, 250u32, 1u32, 0u32);
+    words(&mut b, 0x2704u32, [0x8000, 0x8000, 0, 0]);
+    frames(&mut b, 2);
+    same(0x000000u32, pixel(&b, 0, 9));
+    same(0x330000u32, pixel(&b, 0, 10));
+    same(0x110000u32, pixel(&b, 1, 10));
+    same(0x220000u32, pixel(&b, 2, 10));
+    same(0x000000u32, pixel(&b, 3, 10));
+    same(0x110000u32, pixel(&b, 15, 10));
+    same(0x220000u32, pixel(&b, 0, 11));
+    same(0x000000u32, pixel(&b, 0, 12));
+    // Odd position, below line 255: colours 29-31.
+    same(0x000000u32, pixel(&b, 300, 250));
+    same(0xFF0000u32, pixel(&b, 301, 250));
+    same(0x000000u32, pixel(&b, 302, 250));
+}
+
+#[test]
+fn test_one_channel_shows_two_sprites() -> void {
+    var b: Bus = machine();
+    place(&mut b, 2u32, 20u32, 10u32, 1u32, 0u32);
+    words(&mut b, 0x2204u32, [0x8000, 0]);
+    // New control words follow the data: at (50, 20).
+    words(&mut b, 0x2208u32, [((20 + 0x2C) << 8) | ((50 + 0x80) >> 1), (21 + 0x2C) << 8, 0x8000, 0x8000, 0, 0]);
+    frames(&mut b, 2);
+    same(0x550000u32, pixel(&b, 20, 10));
+    same(0x770000u32, pixel(&b, 50, 20));
+    same(0x000000u32, pixel(&b, 20, 20));
+}
+
+#[test]
+fn test_attached_pair_has_fifteen_colors() -> void {
+    var b: Bus = machine();
+    place(&mut b, 4u32, 30u32, 10u32, 1u32, 0u32);
+    place(&mut b, 5u32, 30u32, 10u32, 1u32, 0x80u32);
+    // Pixel 0 is 2 + 3 * 4, pixel 1 is 1 * 4.
+    words(&mut b, 0x2404u32, [0x0000, 0x8000, 0, 0]);
+    words(&mut b, 0x2504u32, [0xC000, 0x8000, 0, 0]);
+    frames(&mut b, 2);
+    same(0xEE0000u32, pixel(&b, 30, 10));
+    same(0x440000u32, pixel(&b, 31, 10));
+}
+
+#[test]
+fn test_priorities() -> void {
+    var b: Bus = machine();
+    // Sprites 1 and 6 overlap; plane 1 is set under both.
+    place(&mut b, 1u32, 0u32, 0u32, 1u32, 0u32);
+    words(&mut b, 0x2104u32, [0x8000, 0x0000, 0, 0]);
+    place(&mut b, 6u32, 0u32, 0u32, 1u32, 0u32);
+    words(&mut b, 0x2604u32, [0xC000, 0x0000, 0, 0]);
+    b.poke16(0x4000u32, 0xFFFFu32);
+    reg(&mut b, 0x100u32, 0x1200u32);
+    // All pairs in front, then only pair 0, then none.
+    reg(&mut b, 0x104u32, 0x0020u32);
+    frames(&mut b, 2);
+    same(0x110000u32, pixel(&b, 0, 0));
+    same(0xDD0000u32, pixel(&b, 1, 0));
+    reg(&mut b, 0x104u32, 0x0008u32);
+    frames(&mut b, 2);
+    same(0x110000u32, pixel(&b, 0, 0));
+    same(0x000011u32, pixel(&b, 1, 0));
+    reg(&mut b, 0x104u32, 0x0000u32);
+    frames(&mut b, 2);
+    same(0x000011u32, pixel(&b, 0, 0));
+}
+
+#[test]
+fn test_collisions() -> void {
+    var b: Bus = machine();
+    place(&mut b, 0u32, 40u32, 5u32, 1u32, 0u32);
+    words(&mut b, 0x2004u32, [0x8000, 0, 0, 0]);
+    place(&mut b, 3u32, 40u32, 5u32, 1u32, 0u32);
+    words(&mut b, 0x2304u32, [0x8000, 0, 0, 0]);
+    // Plane 1 has a pixel there and plane 2 has not.
+    b.poke16(0x4000u32 + 5u32 * 40u32 + 4u32, 0x0080u32);
+    reg(&mut b, 0x100u32, 0x2200u32);
+    // Playfield bits compared: plane 1 set, plane 2 set. Odd sprites do not count.
+    reg(&mut b, 0x098u32, 0x00C3u32);
+    frames(&mut b, 1);
+    b.peek16(0xDFF00Eu32);
+    frames(&mut b, 1);
+    // Sprite 0 with the odd planes only.
+    same(0x8002u32, b.peek16(0xDFF00Eu32));
+    same(0x8000u32, b.peek16(0xDFF00Eu32));
+    // With sprite 3 enabled, pairs 0 and 1 collide too, and pair 1 with the odd planes.
+    reg(&mut b, 0x098u32, 0x20C3u32);
+    frames(&mut b, 1);
+    same(0x8206u32, b.peek16(0xDFF00Eu32));
+}
+
+#[test]
+fn test_dma_slots() -> void {
+    var b: Bus = machine();
+    place(&mut b, 0u32, 0u32, 10u32, 5u32, 0u32);
+    frames(&mut b, 1);
+    let lines: list<i64> = [24, 25, 26, 0x2C + 9, 0x2C + 10, 0x2C + 14, 0x2C + 15, 0x2C + 16];
+    let used: list<i32> = [0, 16, 0, 0, 2, 2, 2, 0];
+    var k: i64 = 0;
+    while k < 8 {
+        while i64(b.custom.line) != lines[k] || b.beam_h() != 0u32 {
+            b.idle(2u32);
+        }
+        var count: i32 = 0;
+        var h: u32 = 0x15u32;
+        while h <= 0x33u32 {
+            count += b.custom.slot_taken(h) ? 1 : 0;
+            h += 1u32;
+        }
+        expect_eq_i32(used[k], count);
+        k += 1;
+    }
+}
+
+#[test]
+fn test_written_by_hand_without_dma() -> void {
+    var b: Bus = machine();
+    reg(&mut b, 0x096u32, 0x0020u32);
+    reg(&mut b, 0x140u32, 0x0048u32);
+    reg(&mut b, 0x142u32, 0x0000u32);
+    reg(&mut b, 0x146u32, 0x0000u32);
+    reg(&mut b, 0x144u32, 0x8000u32);
+    frames(&mut b, 2);
+    // The same data on every line, until SPRxCTL is written.
+    same(0x110000u32, pixel(&b, 16, 0));
+    same(0x110000u32, pixel(&b, 16, 200));
+    reg(&mut b, 0x142u32, 0x0000u32);
+    frames(&mut b, 2);
+    same(0x000000u32, pixel(&b, 16, 0));
+}

@@ -4,10 +4,14 @@
 mod std::strbuf;
 mod amiga::sys;
 mod amiga::custom;
+mod amiga::input;
+mod video::keys;
 mod video::shader;
 use std::strbuf::len;
 use amiga::sys::*;
 use amiga::custom::*;
+use amiga::input::*;
+use video::keys::*;
 use video::shader::*;
 
 // The SDL3 functions used here. Structures are passed as raw memory, laid out as in the
@@ -18,8 +22,14 @@ extern fn SDL_GetError() -> str8;
 extern fn SDL_strdup(text: str8) -> ptr<u8>;
 extern fn SDL_DelayNS(ns: u64) -> void;
 extern fn SDL_PollEvent(event: ptr<u8>) -> bool;
-extern fn SDL_HideCursor() -> bool;
-extern fn SDL_ShowCursor() -> bool;
+extern fn SDL_SetWindowRelativeMouseMode(window: ptr<u8>, enabled: bool) -> bool;
+extern fn SDL_OpenGamepad(id: u32) -> ptr<u8>;
+extern fn SDL_CloseGamepad(gamepad: ptr<u8>) -> void;
+extern fn SDL_GamepadConnected(gamepad: ptr<u8>) -> bool;
+extern fn SDL_GetGamepadButton(gamepad: ptr<u8>, button: i32) -> bool;
+extern fn SDL_GetGamepadAxis(gamepad: ptr<u8>, axis: i32) -> i16;
+extern fn SDL_PushEvent(event: ptr<u8>) -> bool;
+extern fn strdup(text: ptr<u8>) -> str8;
 
 extern fn SDL_CreateWindow(title: str8, w: i32, h: i32, flags: u64) -> ptr<u8>;
 extern fn SDL_GetWindowFlags(window: ptr<u8>) -> u64;
@@ -49,7 +59,7 @@ extern fn SDL_SavePNG(surface: ptr<u8>, path: str8) -> bool;
 extern fn SDL_ReadSurfacePixel(surface: ptr<u8>, x: i32, y: i32, r: ptr<u8>, g: ptr<u8>, b: ptr<u8>, a: ptr<u8>) -> bool;
 extern fn SDL_DestroySurface(surface: ptr<u8>) -> void;
 
-/// Filter settings. Amounts are 0 to 1, and only `brightness` affects every filter.
+/// Display and input settings. Amounts are 0 to 1, and only `brightness` affects every filter.
 pub struct Look {
     // 0 raw, 1 sharp, 2 smooth, 3 crt
     var filter: i32;
@@ -60,6 +70,9 @@ pub struct Look {
     var softness: f32;
     var vignette: f32;
     var brightness: f32;
+    // Mouse counts per point of movement, and whether the arrow keys are a joystick.
+    var mouse_speed: f32;
+    var arrows: bool;
 };
 
 pub struct Screen {
@@ -78,6 +91,17 @@ pub struct Screen {
     var long_field: bool;
     var open: bool;
     var fullscreen: bool;
+    // Requests for the main loop: a file dropped on the window ("" if none), and a reset.
+    var dropped: str8;
+    var reset_wanted: bool;
+    // The mouse controls the Amiga. Movement not passed on yet, in counts.
+    var captured: bool;
+    var mouse_dx: f32;
+    var mouse_dy: f32;
+    // Amiga keys that are down, one bit each, and joystick bits from the arrow keys.
+    var held_keys: fixedarray<u32, 4>;
+    var key_stick: u32;
+    var gamepad: ptr<u8>;
 };
 
 impl Screen {
@@ -131,6 +155,8 @@ impl Screen {
             self.uniforms = ptr_from_address<f32>(ptr_address(alloc_bytes(64)));
         }
         self.open = true;
+        self.dropped = "";
+        self.gamepad = Screen::null();
         return "";
     }
 
@@ -141,6 +167,8 @@ impl Screen {
             if !SDL_Init(0x20u32) {
                 return SDL_GetError();
             }
+            // Game controllers are optional.
+            SDL_Init(0x2000u32);
             // Resizable, high pixel density. The size gives the 4:3 shape of a TV picture.
             self.window = SDL_CreateWindow("mla500", 1124, 864, 0x2020u64);
             if Screen::missing(self.window) {
@@ -193,13 +221,9 @@ impl Screen {
 
     fn toggle_fullscreen(self: &mut Self) -> void {
         self.fullscreen = !self.fullscreen;
+        self.capture_mouse(self.fullscreen);
         unsafe {
             SDL_SetWindowFullscreen(self.window, self.fullscreen);
-            if self.fullscreen {
-                SDL_HideCursor();
-            } else {
-                SDL_ShowCursor();
-            }
         }
     }
 
@@ -226,26 +250,178 @@ impl Screen {
         }
     }
 
-    /// @brief Handle window events: closing, Cmd-F (full screen) and Cmd-T (next filter).
-    pub fn poll(self: &mut Self) -> void {
+    // ---- input ----
+
+    fn capture_mouse(self: &mut Self, on: bool) -> void {
+        self.captured = on;
+        unsafe {
+            SDL_SetWindowRelativeMouseMode(self.window, on);
+        }
+    }
+
+    // Send a key to the Amiga once per press and release.
+    fn send_key(self: &mut Self, input: &mut Input, code: i32, down: bool) -> void {
+        if code < 0 {
+            return;
+        }
+        let word: i64 = i64(code >> 5);
+        let mark: u32 = 1u32 << u32(code & 31);
+        if ((self.held_keys[word] & mark) != 0u32) != down {
+            self.held_keys[word] = self.held_keys[word] ^ mark;
+            input.key(u32(code), down);
+        }
+    }
+
+    // Joystick bit of a key when the arrow keys act as a joystick, or 0.
+    fn stick_key(self: &Self, scancode: u32) -> u32 {
+        if !self.look.arrows {
+            return 0u32;
+        }
+        switch scancode {
+            case 82u32: { return 1u32; }
+            case 81u32: { return 2u32; }
+            case 80u32: { return 4u32; }
+            case 79u32: { return 8u32; }
+            case 230u32: { return 16u32; }
+            case 228u32: { return 16u32; }
+            default: { return 0u32; }
+        }
+    }
+
+    // Command keys of the emulator itself, by the letter on the key.
+    fn command(self: &mut Self, letter: u32) -> void {
+        switch letter {
+            case 0x66u32: { self.toggle_fullscreen(); }
+            case 0x74u32: { self.look.filter = (self.look.filter + 1) % 4; }
+            case 0x67u32: { self.capture_mouse(!self.captured); }
+            case 0x6Au32: {
+                self.look.arrows = !self.look.arrows;
+                self.key_stick = 0u32;
+            }
+            case 0x72u32: { self.reset_wanted = true; }
+            default: { return; }
+        }
+    }
+
+    fn key_event(self: &mut Self, input: &mut Input, down: bool) -> void {
+        var scancode: u32 = 0u32;
+        var letter: u32 = 0u32;
+        var modifiers: u32 = 0u32;
+        var again: bool = false;
         unsafe {
             let words: ptr<u32> = ptr_from_address<u32>(ptr_address(self.event));
+            scancode = words[6];
+            letter = words[7];
+            modifiers = words[8] & 0xFFFFu32;
+            again = self.event[37] != 0u8;
+        }
+        if again {
+            return;
+        }
+        if down && (modifiers & 0x0400u32) != 0u32 {
+            self.command(letter);
+            return;
+        }
+        if scancode == 57u32 {
+            // Caps lock stays down on the Amiga while its light is on.
+            self.send_key(&mut input, 0x62, (modifiers & 0x2000u32) != 0u32);
+            return;
+        }
+        let stick: u32 = self.stick_key(scancode);
+        if stick != 0u32 {
+            self.key_stick = down ? self.key_stick | stick : self.key_stick & ~stick;
+            return;
+        }
+        self.send_key(&mut input, Keys::amiga(scancode), down);
+    }
+
+    fn mouse_button(self: &mut Self, input: &mut Input, down: bool) -> void {
+        // The first click in the window only captures the mouse.
+        if down && !self.captured {
+            self.capture_mouse(true);
+            return;
+        }
+        var button: u8 = 0u8;
+        unsafe {
+            button = self.event[24];
+        }
+        if button == 1u8 {
+            input.mouse_left = down;
+        }
+        if button == 2u8 {
+            input.mouse_middle = down;
+        }
+        if button == 3u8 {
+            input.mouse_right = down;
+        }
+    }
+
+    // Pass on whole counts, at most 100 at a time: the counters wrap at 256, so software
+    // would take a bigger step for one in the other direction.
+    fn move_mouse(self: &mut Self, input: &mut Input) -> void {
+        var dx: i64 = i64(self.mouse_dx);
+        var dy: i64 = i64(self.mouse_dy);
+        dx = dx > 100 ? 100 : dx < -100 ? -100 : dx;
+        dy = dy > 100 ? 100 : dy < -100 ? -100 : dy;
+        self.mouse_dx -= f32(dx);
+        self.mouse_dy -= f32(dy);
+        input.move_mouse(dx, dy);
+    }
+
+    fn read_gamepad(self: &Self) -> u32 {
+        if Screen::missing(self.gamepad) {
+            return 0u32;
+        }
+        unsafe {
+            let x: i16 = SDL_GetGamepadAxis(self.gamepad, 0);
+            let y: i16 = SDL_GetGamepadAxis(self.gamepad, 1);
+            return (SDL_GetGamepadButton(self.gamepad, 11) || y < -16000i16 ? 1u32 : 0u32)
+                | (SDL_GetGamepadButton(self.gamepad, 12) || y > 16000i16 ? 2u32 : 0u32)
+                | (SDL_GetGamepadButton(self.gamepad, 13) || x < -16000i16 ? 4u32 : 0u32)
+                | (SDL_GetGamepadButton(self.gamepad, 14) || x > 16000i16 ? 8u32 : 0u32)
+                | (SDL_GetGamepadButton(self.gamepad, 0) ? 16u32 : 0u32)
+                | (SDL_GetGamepadButton(self.gamepad, 1) ? 32u32 : 0u32);
+        }
+    }
+
+    /// @brief Handle window events and pass keys, mouse and joystick on to the machine.
+    pub fn poll(self: &mut Self, input: &mut Input) -> void {
+        unsafe {
+            let words: ptr<u32> = ptr_from_address<u32>(ptr_address(self.event));
+            let numbers: ptr<f32> = ptr_from_address<f32>(ptr_address(self.event));
+            let longs: ptr<u64> = ptr_from_address<u64>(ptr_address(self.event));
             while SDL_PollEvent(self.event) {
-                let kind: u32 = words[0];
-                if kind == 0x100u32 || kind == 0x210u32 {
-                    self.open = false;
-                }
-                // Key down, not repeated, with a Command key.
-                if kind == 0x300u32 && self.event[37] == 0u8 && (words[8] & 0x0C00u32) != 0u32 {
-                    if words[7] == 0x66u32 {
-                        self.toggle_fullscreen();
+                switch words[0] {
+                    case 0x100u32: { self.open = false; }
+                    case 0x210u32: { self.open = false; }
+                    case 0x300u32: { self.key_event(&mut input, true); }
+                    case 0x301u32: { self.key_event(&mut input, false); }
+                    case 0x400u32: {
+                        if self.captured {
+                            self.mouse_dx += numbers[9] * self.look.mouse_speed;
+                            self.mouse_dy += numbers[10] * self.look.mouse_speed;
+                        }
                     }
-                    if words[7] == 0x74u32 {
-                        self.look.filter = (self.look.filter + 1) % 4;
+                    case 0x401u32: { self.mouse_button(&mut input, true); }
+                    case 0x402u32: { self.mouse_button(&mut input, false); }
+                    case 0x653u32: {
+                        if Screen::missing(self.gamepad) {
+                            self.gamepad = SDL_OpenGamepad(words[4]);
+                        }
                     }
+                    case 0x654u32: {
+                        if !Screen::missing(self.gamepad) && !SDL_GamepadConnected(self.gamepad) {
+                            SDL_CloseGamepad(self.gamepad);
+                            self.gamepad = Screen::null();
+                        }
+                    }
+                    case 0x1000u32: { self.dropped = strdup(ptr_from_address<u8>(longs[5])); }
+                    default: { words[0] = 0u32; }
                 }
             }
         }
+        self.move_mouse(&mut input);
+        input.stick = self.key_stick | self.read_gamepad();
     }
 
     /// @brief Take the picture the machine has just finished.
@@ -304,6 +480,21 @@ impl Screen {
     pub fn present(self: &mut Self) -> void {
         unsafe {
             SDL_RenderPresent(self.renderer);
+        }
+    }
+
+    /// @brief Queue an event as if it came from the system, for tests. `at` is a 32-bit
+    /// word of the SDL event structure.
+    pub fn push_event(self: &mut Self, kind: u32, at: i64, value: u32, modifiers: u32) -> void {
+        unsafe {
+            let event: ptr<u8> = alloc_bytes(128);
+            let words: ptr<u32> = ptr_from_address<u32>(ptr_address(event));
+            words[0] = kind;
+            words[at] = value;
+            if modifiers != 0u32 {
+                words[8] = modifiers;
+            }
+            SDL_PushEvent(event);
         }
     }
 

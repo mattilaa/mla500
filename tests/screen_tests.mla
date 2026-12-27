@@ -5,12 +5,15 @@ mod std::testing;
 mod std::strbuf;
 mod amiga::sys;
 mod amiga::custom;
+mod amiga::input;
+mod video::keys;
 mod video::shader;
 mod video::screen;
 use std::testing::*;
 use std::strbuf::len;
 use amiga::sys::*;
 use amiga::custom::*;
+use amiga::input::*;
 use video::screen::*;
 
 fn chips() -> Custom {
@@ -170,5 +173,54 @@ fn test_tube_has_scanlines_stripes_and_dark_corners() -> void {
         s.draw(1.0);
         close_to(0x000000u32, s.pixel(3, 3));
         expect_true((s.pixel(750, 576) & 255u32) > 0x78u32);
+    }
+}
+
+fn next_code(input: &mut Input) -> i32 {
+    input.wait = 0;
+    let raw: i32 = input.next_key();
+    if raw < 0 {
+        return -1;
+    }
+    let value: u32 = ~u32(raw) & 255u32;
+    return i32((value >> 1) | ((value & 1u32) << 7));
+}
+
+#[test]
+fn test_window_events_reach_the_machine() -> void {
+    var s: Screen = opened(look(0));
+    var input: Input {};
+    if s.open {
+        // Word 6 of a key event is the scancode, word 7 the letter, word 8 the modifiers.
+        s.push_event(0x300u32, 6, 4u32, 0u32);
+        s.push_event(0x301u32, 6, 4u32, 0u32);
+        s.push_event(0x301u32, 6, 4u32, 0u32);
+        s.poll(&mut input);
+        expect_eq_i32(0x20, next_code(&mut input));
+        expect_eq_i32(0xA0, next_code(&mut input));
+        expect_eq_i32(-1, next_code(&mut input));
+        // Left Command and T changes the filter and is not typed.
+        s.push_event(0x300u32, 7, 0x74u32, 0x0400u32);
+        s.poll(&mut input);
+        expect_eq_i32(1, s.look.filter);
+        expect_eq_i32(-1, next_code(&mut input));
+        // Arrow keys as a joystick: up and right Alt.
+        s.push_event(0x300u32, 7, 0x6Au32, 0x0400u32);
+        s.push_event(0x300u32, 6, 82u32, 0u32);
+        s.push_event(0x300u32, 6, 230u32, 0u32);
+        s.poll(&mut input);
+        expect_eq_i64(17, i64(input.stick & 31u32));
+        s.push_event(0x301u32, 6, 82u32, 0u32);
+        s.poll(&mut input);
+        expect_eq_i64(16, i64(input.stick & 31u32));
+        // The first click captures the mouse, the second is passed on.
+        s.push_event(0x401u32, 6, 0x0101u32, 0u32);
+        s.push_event(0x402u32, 6, 0x0001u32, 0u32);
+        s.poll(&mut input);
+        expect_true(s.captured);
+        expect_false(input.mouse_left);
+        s.push_event(0x401u32, 6, 0x0101u32, 0u32);
+        s.poll(&mut input);
+        expect_true(input.mouse_left);
     }
 }

@@ -1,0 +1,106 @@
+/// \file input_tests.mla
+/// \brief Mouse, joystick and keyboard as software sees them, and SDL key codes.
+
+mod std::testing;
+mod amiga::bus;
+mod amiga::custom;
+mod amiga::input;
+mod video::keys;
+use std::testing::*;
+use amiga::bus::*;
+use amiga::custom::*;
+use amiga::input::*;
+use video::keys::*;
+
+fn same(expected: u32, actual: u32) -> void {
+    expect_eq_i64(i64(expected), i64(actual));
+}
+
+#[test]
+fn test_mouse() -> void {
+    var b: Bus = Bus::amiga(false);
+    b.custom.input.move_mouse(5, -3);
+    same(0xFD05u32, b.peek16(0xDFF00Au32));
+    b.custom.input.move_mouse(-6, 3);
+    same(0x00FFu32, b.peek16(0xDFF00Au32));
+    same(0xC0u32, b.peek16(0xBFE000u32) & 0xC0u32);
+    same(0x5500u32, b.peek16(0xDFF016u32));
+    b.custom.input.mouse_left = true;
+    b.custom.input.mouse_right = true;
+    same(0x80u32, b.peek16(0xBFE000u32) & 0xC0u32);
+    same(0x5100u32, b.peek16(0xDFF016u32));
+}
+
+#[test]
+fn test_joystick_directions() -> void {
+    var b: Bus = Bus::amiga(false);
+    var stick: u32 = 0u32;
+    while stick < 16u32 {
+        b.custom.input.stick = stick;
+        // Decoded the way games do it.
+        let value: u32 = b.peek16(0xDFF00Cu32);
+        let mixed: u32 = value ^ (value >> 1);
+        same(stick & 1u32, (mixed >> 8) & 1u32);
+        same((stick >> 1) & 1u32, mixed & 1u32);
+        same((stick >> 2) & 1u32, (value >> 9) & 1u32);
+        same((stick >> 3) & 1u32, (value >> 1) & 1u32);
+        stick += 1u32;
+    }
+    b.custom.input.stick = 48u32;
+    same(0x40u32, b.peek16(0xBFE000u32) & 0xC0u32);
+    same(0x1500u32, b.peek16(0xDFF016u32));
+}
+
+// Wait up to `lines` raster lines for a key. Returns its code, or -1.
+fn key(b: &mut Bus, lines: i32) -> i32 {
+    var k: i32 = 0;
+    while k < lines {
+        b.idle(454u32);
+        if (b.peek16(0xBFED00u32) & 8u32) != 0u32 {
+            let raw: u32 = ~b.peek16(0xBFEC00u32) & 255u32;
+            return i32((raw >> 1) | ((raw & 1u32) << 7));
+        }
+        k += 1;
+    }
+    return -1;
+}
+
+#[test]
+fn test_keyboard_waits_for_the_handshake() -> void {
+    var b: Bus = Bus::amiga(false);
+    b.custom.input.key(0x45u32, true);
+    b.custom.input.key(0x45u32, false);
+    expect_eq_i32(0x45, key(&mut b, 3));
+    // Not acknowledged: the next one takes 143 ms.
+    expect_eq_i32(-1, key(&mut b, 2000));
+    expect_eq_i32(0xC5, key(&mut b, 400));
+    b.custom.input.key(0x20u32, true);
+    b.poke16(0xBFEE00u32, 0x40u32);
+    b.poke16(0xBFEE00u32, 0x00u32);
+    expect_eq_i32(0x20, key(&mut b, 40));
+    expect_eq_i32(-1, key(&mut b, 3000));
+}
+
+#[test]
+fn test_key_codes_are_unique() -> void {
+    // A, 1, 0, return, F10, cursor up, left of Z, right Amiga
+    let scancodes: list<u32> = [4u32, 30u32, 39u32, 40u32, 67u32, 82u32, 100u32, 231u32];
+    let codes: list<i32> = [0x20, 0x01, 0x0A, 0x44, 0x59, 0x4C, 0x30, 0x67];
+    var k: i64 = 0;
+    while k < 8 {
+        expect_eq_i32(codes[k], Keys::amiga(scancodes[k]));
+        k += 1;
+    }
+    // Apart from help and control, which have several keys, no code is used twice.
+    var scancode: u32 = 0u32;
+    while scancode < 240u32 {
+        let code: i32 = Keys::amiga(scancode);
+        expect_true(code < 0x68);
+        var other: u32 = scancode + 1u32;
+        while other < 240u32 && code >= 0 && code != 0x5F && code != 0x63 {
+            expect_true(Keys::amiga(other) != code);
+            other += 1u32;
+        }
+        scancode += 1u32;
+    }
+}

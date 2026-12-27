@@ -10,10 +10,12 @@ For macOS on Apple Silicon. Implemented so far:
 - copper and bitplane display: low and high resolution, interlace, HAM, half-brite and
   dual playfield
 - blitter: copies, logic, shifts, fills and lines, sharing the bus with the CPU
+- sprites with attached pairs, priorities and collisions
+- mouse, keyboard, and a joystick from a game controller or the arrow keys
 - floppy drive DF0, reading 880 KB ADF images (write protected)
 - a window locked to the display's refresh, with a tube TV filter
 
-There are no sprites, sound or input yet. Kickstart 1.3 boots AmigaDOS disks.
+There is no sound yet. Kickstart 1.3 boots AmigaDOS disks.
 
 ## Build
 
@@ -38,7 +40,23 @@ build/mla500 --help                 # all options
 ```
 
 Kickstart is copyrighted and not included: supply your own 256 KB or 512 KB image. Git
-ignores `roms/` and `adfs/`. In the window, Cmd-F toggles full screen and Cmd-T changes the filter.
+ignores `roms/` and `adfs/`. To change the disk, drop an ADF file on the window.
+
+### Keys, mouse and joystick
+
+Click in the window to use the mouse, which is in port 1. A game controller is the joystick in
+port 2. These combinations with the **left** Command key are for the emulator:
+
+| Keys | Action |
+| --- | --- |
+| Cmd-F | full screen |
+| Cmd-T | next filter |
+| Cmd-G | release or capture the mouse |
+| Cmd-J | use the arrow keys as the joystick, with right Alt or right Ctrl to fire (also `--arrows`) |
+| Cmd-R | reset |
+
+Right Command is the right Amiga key, F11 the left Amiga key and F12 is Help. Other keys are in
+the same place as on the Amiga keyboard. `--mouse-speed` takes 10 to 400.
 
 ### Motion
 
@@ -79,7 +97,7 @@ builds and tests every pull request and `main`.
 ## Layout
 
 - `src/amiga/`: bus, memory map and master clock; CIAs; custom chips; blitter;
-  floppy drive
+  sprites; floppy drive; input devices
 - `src/m68k/`: 68000 state and exceptions, addressing modes, arithmetic, decoding
 - `src/video/`: window, Metal filter shader and frame pacing
 - `src/demo.mla`: the built-in demo
