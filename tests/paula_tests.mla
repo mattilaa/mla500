@@ -319,3 +319,20 @@ fn test_samples_keep_in_step_at_60_hz() -> void {
     q.run(3546895 - clocks, 0u32);
     expect_true(q.made > 39990 && q.made < 40010);
 }
+
+#[test]
+fn test_mixer_repeats_the_newest_frame() -> void {
+    var m: Mixer {};
+    m.power_on();
+    m.hold(10);
+    expect_eq_i64(0, m.fill());
+    var p: Paula {};
+    p.power_on();
+    p.run(200000, 0u32);
+    unsafe {
+        m.write(p.frames, 0, 100, ptr_from_address<f32>(ptr_address(alloc_bytes(8192))));
+    }
+    m.hold(50);
+    m.hold(-5);
+    expect_eq_i64(150, m.fill());
+}

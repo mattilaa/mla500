@@ -1,32 +1,44 @@
 /// \file pacing.mla
-/// \brief Decides how many Amiga frames to run for each display refresh.
+/// \brief Where the machine should be at any time, and which of its frames a refresh shows.
+///
+/// The machine runs on its own thread and follows a line: a place, counted in Amiga frames,
+/// that moves with the clock. A display that stalls does not hold it up.
 ///
 /// Locked: every Amiga frame is shown for the same number of refreshes, so motion is
-/// perfectly even. At 60 Hz a PAL machine then runs 20% faster than its 49.92 frames a second.
-/// At 50 Hz it needs a display with 50 or 100 refreshes. On others it is unlocked: the machine
-/// keeps its original speed, and refreshes that span two Amiga frames show a mix of both.
+/// perfectly even. The line is then tied to the display's refreshes. Unlocked: it moves at
+/// exactly 49.92 or 60 frames a second, and refreshes that span two frames show a mix of both.
 
 pub struct Pacer {
+    // The 60 Hz mode.
+    var fast: bool;
     // Refreshes per second.
     var refresh: f64;
     var locked: bool;
     // Refreshes per Amiga frame when locked, and how many of them are left.
     var repeats: i64;
     var left: i64;
-    // Unlocked: how long the newest frame has been on, in Amiga frames.
-    var phase: f64;
-    var skipped: bool;
-    // Unlocked: mean time between refreshes in ns, without the missed ones.
-    var mean_ns: f64;
+    // The line: at `line_ns` the machine is at `line_place`; it moves `rate` frames a second.
+    var line_ns: f64;
+    var line_place: f64;
+    var rate: f64;
+    var started: bool;
+    // Frame to show in the next refresh, and the place when it is drawn.
+    var goal: i64;
+    var place: f64;
+    // Smoothed time of the last refresh and time between refreshes, in ns.
+    var beat: f64;
+    var period: f64;
     // Measured refresh rate.
     var last_ns: i64;
     var total_ns: i64;
     var samples: i64;
     // Rate the display claims, and a test whether it is that fast again: refreshes left in
-    // the test and when it began.
+    // the test, when it began, and refreshes until the next one.
     var reported: f64;
     var testing: i64;
     var test_ns: i64;
+    var test_wait: i64;
+    var test_pause: i64;
 };
 
 impl Pacer {
@@ -35,115 +47,141 @@ impl Pacer {
         return 7093790.0 / (313.0 * 454.0);
     }
 
+    pub fn wanted_rate(fast: bool) -> f64 {
+        return fast ? 60.0 : Pacer::pal_rate();
+    }
+
     /// @brief `fast` is the 60 Hz mode.
     pub fn new(refresh: f64, fast: bool) -> Pacer {
         var p: Pacer {};
-        p.reported = refresh;
-        p.set_refresh(refresh, fast);
-        p.mean_ns = 1000000000.0 / p.refresh;
+        p.fast = fast;
+        p.reported = refresh > 1.0 ? refresh : 60.0;
+        p.test_pause = 120;
+        p.set_refresh(p.reported);
         return p;
     }
 
-    /// @brief True if whole refreshes of a display give this mode's speed: 48 to 66 frames a
-    /// second in the 60 Hz mode, within 1% of the original speed in the 50 Hz mode.
-    pub fn suits(refresh: f64, fast: bool) -> bool {
-        let limit: f64 = fast ? 66.0 : Pacer::pal_rate() * 1.01;
-        var repeats: f64 = 1.0;
-        while refresh / repeats > limit {
-            repeats += 1.0;
-        }
-        return refresh / repeats > (fast ? 47.5 : Pacer::pal_rate() * 0.99);
+    /// @brief Refreshes for each frame, if whole ones give this mode's speed within 1%.
+    /// Otherwise 0.
+    pub fn whole_repeats(refresh: f64, fast: bool) -> i64 {
+        let ratio: f64 = refresh / Pacer::wanted_rate(fast);
+        let count: i64 = i64(ratio + 0.5);
+        return count > 0 && ratio / f64(count) > 0.99 && ratio / f64(count) < 1.01 ? count : 0;
     }
 
-    fn set_refresh(self: &mut Self, refresh: f64, fast: bool) -> void {
-        self.refresh = refresh > 1.0 ? refresh : 60.0;
-        self.repeats = 1;
-        let limit: f64 = fast ? 66.0 : Pacer::pal_rate() * 1.01;
-        while self.refresh / f64(self.repeats) > limit {
-            self.repeats += 1;
-        }
-        self.locked = Pacer::suits(self.refresh, fast);
+    fn set_refresh(self: &mut Self, refresh: f64) -> void {
+        self.refresh = refresh;
+        self.period = 1000000000.0 / refresh;
+        self.repeats = Pacer::whole_repeats(refresh, self.fast);
+        self.locked = self.repeats > 0;
         self.left = 0;
-    }
-
-    // Amiga frames in one refresh when unlocked.
-    fn span(self: &Self) -> f64 {
-        return Pacer::pal_rate() * self.mean_ns / 1000000000.0;
-    }
-
-    /// @brief A refresh took `elapsed` ns and `missed` others went by in that time. The
-    /// original speed follows the clock, even while the display is slower than it says.
-    pub fn follow(self: &mut Self, elapsed: i64, missed: i64) -> void {
-        let time: f64 = f64(elapsed) - f64(missed) * 1000000000.0 / self.refresh;
-        self.mean_ns += (time - self.mean_ns) / 32.0;
-        self.missed(missed);
+        self.rate = self.locked ? refresh / f64(self.repeats) : Pacer::wanted_rate(self.fast);
+        self.started = false;
     }
 
     /// @brief Amiga frames per second.
     pub fn frame_rate(self: &Self) -> f64 {
-        return self.locked ? self.refresh / f64(self.repeats) : Pacer::pal_rate();
+        return self.rate;
     }
 
-    /// @brief Amiga frames to run before the next refresh.
-    pub fn next(self: &mut Self) -> i64 {
-        if self.locked {
-            if self.left > 0 {
-                self.left -= 1;
-                return 0;
-            }
-            self.left = self.repeats - 1;
-            return 1;
-        }
-        self.phase += self.span();
-        let count: i64 = i64(self.phase);
-        self.phase -= f64(count);
-        self.skipped = count > 1;
-        return count;
+    /// @brief Where the machine should be at time `ns`.
+    pub fn place_at(self: &Self, ns: f64) -> f64 {
+        return self.line_place + (ns - self.line_ns) * self.rate / 1000000000.0;
     }
 
-    /// @brief `count` refreshes went by without a new picture. The machine catches up,
-    /// unless it is locked: then it runs slower, and motion stays even.
-    pub fn missed(self: &mut Self, count: i64) -> void {
+    /// @brief Continue from `place` at time `ns`: at the start, and after a pause.
+    pub fn start(self: &mut Self, ns: i64, place: f64) -> void {
+        self.line_ns = f64(ns);
+        self.line_place = place;
+        self.started = true;
+        self.left = 0;
+        self.goal = i64(place);
+    }
+
+    // Refreshes for which the goal has been on, when locked.
+    fn age(self: &Self) -> f64 {
+        return f64(self.repeats - 1 - self.left) / f64(self.repeats);
+    }
+
+    /// @brief Choose what the next refresh shows. It is drawn at time `ns`.
+    pub fn plan(self: &mut Self, ns: f64) -> void {
         if !self.locked {
-            self.phase += Pacer::pal_rate() / self.refresh * f64(count);
+            self.place = self.place_at(ns);
+            self.goal = i64(self.place);
+            return;
         }
+        if self.left > 0 {
+            self.left -= 1;
+        } else {
+            self.left = self.repeats - 1;
+            self.goal += 1;
+        }
+        // The machine is elsewhere after a pause or when refreshes were missed. Correct that in
+        // whole refreshes, so that the machine neither gains nor loses time.
+        let off: f64 = (self.place_at(ns) - self.age() - f64(self.goal)) * f64(self.repeats);
+        if off > 0.75 || off < -0.75 {
+            let count: i64 = self.goal * self.repeats + self.repeats - 1 - self.left + i64(off + 1000.5) - 1000;
+            self.goal = count / self.repeats;
+            self.left = self.repeats - 1 - count % self.repeats;
+        }
+        // Be ready half a millisecond early.
+        self.rate = 1000000000.0 / (self.period * f64(self.repeats));
+        self.place = f64(self.goal) + self.age();
+        self.line_place = self.place + 0.0005 * self.rate;
+        self.line_ns = ns;
     }
 
-    /// @brief How much of the frame after those of `next` to run before the next refresh.
-    /// Spreading the work keeps the delay of sound and input small.
-    pub fn part(self: &Self) -> f64 {
-        return self.locked ? f64(self.repeats - 1 - self.left) / f64(self.repeats) : self.phase;
-    }
-
-    /// @brief Share of the newest frame in this refresh; the rest is the one before it.
-    pub fn weight(self: &Self) -> f64 {
-        let span: f64 = self.span();
-        if self.locked || self.skipped || self.phase >= span {
+    /// @brief Share of the newest frame in the planned refresh if that is frame `newest`; the
+    /// rest is the one before it.
+    pub fn weight(self: &Self, newest: i64) -> f64 {
+        if self.locked {
             return 1.0;
         }
-        return self.phase / span;
+        let share: f64 = (self.place - f64(newest)) * 1000000000.0 / (self.rate * self.period);
+        return share < 0.0 ? 0.0 : share > 1.0 ? 1.0 : share;
     }
 
-    /// @brief True if the next picture should be drawn at once. Work that is spread over a
-    /// slow refresh would miss faster ones, and so hide them.
+    /// @brief True if the next picture should be drawn at once. Drawing late in a slow refresh
+    /// would miss faster ones, and so hide them.
     pub fn hurry(self: &Self) -> bool {
         return self.testing > 0;
     }
 
+    /// @brief A refresh was shown at `ns`. Returns the number of refreshes missed before it.
+    pub fn refreshed(self: &mut Self, ns: i64) -> i64 {
+        let time: f64 = f64(ns) - self.beat;
+        if self.beat == 0.0 || self.testing > 0 || time > 1000000000.0 {
+            self.beat = f64(ns);
+            return 0;
+        }
+        var count: i64 = i64(time / self.period + 0.5);
+        count = count < 1 ? 1 : count;
+        // Single refreshes are reported late or early by up to a millisecond.
+        let off: f64 = time - f64(count) * self.period;
+        self.beat += f64(count) * self.period + off / 16.0;
+        self.period += off / 1024.0;
+        return count - 1;
+    }
+
     // Four refreshes without waiting. The first only fills the display's queue.
-    fn test_speed(self: &mut Self, now_ns: i64, fast: bool) -> void {
+    fn test_speed(self: &mut Self, now_ns: i64) -> void {
         self.testing -= 1;
         if self.testing == 3 {
             self.test_ns = now_ns;
         }
-        if self.testing == 0 && f64(now_ns - self.test_ns) / 3.0 < 0.75 * 1000000000.0 / self.refresh {
-            self.set_refresh(self.reported, fast);
+        if self.testing == 0 {
+            if f64(now_ns - self.test_ns) / 3.0 < 0.75 * 1000000000.0 / self.refresh {
+                self.set_refresh(self.reported);
+            }
+            // Tests disturb the picture, so make them rare.
+            self.test_wait = self.test_pause;
+            self.test_pause = self.test_pause < 4000 ? self.test_pause * 2 : self.test_pause;
         }
     }
 
     /// @brief Follow the real refresh rate, given the time after each one. The reported rate
     /// can be wrong, for example in low power mode. Pass 0 after a pause.
-    pub fn measure(self: &mut Self, now_ns: i64, fast: bool) -> void {
+    pub fn measure(self: &mut Self, now_ns: i64) -> void {
         let elapsed: i64 = now_ns - self.last_ns;
         let paused: bool = self.last_ns == 0 || now_ns == 0 || elapsed > 250000000;
         self.last_ns = now_ns;
@@ -154,10 +192,13 @@ impl Pacer {
             return;
         }
         if self.testing > 0 {
-            self.test_speed(now_ns, fast);
+            self.test_speed(now_ns);
             return;
         }
-        self.total_ns += elapsed;
+        self.test_wait -= self.test_wait > 0 ? 1 : 0;
+        // A single long stall says nothing about the rate.
+        let limit: i64 = i64(self.period * 2.5);
+        self.total_ns += elapsed < limit ? elapsed : i64(self.period);
         self.samples += 1;
         if self.samples < 120 {
             return;
@@ -167,9 +208,9 @@ impl Pacer {
         self.samples = 0;
         let ratio: f64 = rate / self.refresh;
         if ratio < 0.92 || ratio > 1.08 {
-            self.set_refresh(rate, fast);
+            self.set_refresh(rate);
         }
-        if self.refresh < self.reported * 0.9 {
+        if self.refresh < self.reported * 0.9 && self.test_wait == 0 {
             self.testing = 4;
         }
     }

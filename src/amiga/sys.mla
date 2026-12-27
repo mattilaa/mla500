@@ -1,6 +1,6 @@
 /// \file sys.mla
-/// \brief libc bindings: zeroed buffers, whole-file reads, a clock, hex text
-/// and mathematics.
+/// \brief libc bindings: zeroed buffers, whole-file reads, a clock, hex text,
+/// mathematics and threads.
 
 mod std::strbuf;
 
@@ -14,6 +14,14 @@ extern fn free(buf: ptr<u8>) -> void;
 extern fn fopen(path: str8, mode: str8) -> ptr<void>;
 extern fn fread(buf: ptr<u8>, size: i64, count: i64, stream: ptr<void>) -> i64;
 extern fn fclose(stream: ptr<void>) -> i32;
+extern fn nanosleep(time: ptr<i64>, left: ptr<i64>) -> i32;
+extern fn dlsym(handle: i64, name: str8) -> ptr<u8>;
+extern fn pthread_create(thread: ptr<u64>, attributes: ptr<u8>, start: ptr<u8>, argument: ptr<u8>) -> i32;
+extern fn pthread_join(thread: u64, result: ptr<u8>) -> i32;
+extern fn pthread_mutex_init(lock: ptr<u8>, attributes: ptr<u8>) -> i32;
+extern fn pthread_mutex_lock(lock: ptr<u8>) -> i32;
+extern fn pthread_mutex_unlock(lock: ptr<u8>) -> i32;
+extern fn pthread_set_qos_class_self_np(quality: u32, priority: i32) -> i32;
 extern fn clock_gettime(clock_id: i32, ts: ptr<i64>) -> i32;
 
 /// @brief Allocate `count` zeroed bytes. Most live as long as the program.
@@ -104,6 +112,91 @@ impl Maths {
     pub fn tan(x: f64) -> f64 {
         unsafe {
             return tan(x);
+        }
+    }
+}
+
+/// A second thread and the lock for what it shares. Methods of a struct are C functions named
+/// Type_method, so one can be the thread's code. std::thread takes no argument to it, and
+/// its functions allocate.
+pub struct Worker {
+    var lock: ptr<u8>;
+    var thread: ptr<u64>;
+};
+
+impl Worker {
+    pub fn prepare(self: &mut Self) -> void {
+        unsafe {
+            self.lock = alloc_bytes(128);
+            self.thread = ptr_from_address<u64>(ptr_address(alloc_bytes(8)));
+            pthread_mutex_init(self.lock, ptr_from_address<u8>(0u64));
+        }
+    }
+
+    /// @brief Address of a method by its C name.
+    pub fn method(name: str8) -> ptr<u8> {
+        unsafe {
+            return dlsym(-2, name);
+        }
+    }
+
+    pub fn address(name: str8) -> u64 {
+        unsafe {
+            let code: ptr<u8> = dlsym(-2, name);
+            return ptr_address(code);
+        }
+    }
+
+    /// @brief Run `method`, such as "Machine_work", on the object at `address`.
+    pub fn begin(self: &Self, method: str8, address: u64) -> bool {
+        unsafe {
+            let code: ptr<u8> = Worker::method(method);
+            return ptr_address(code) != 0u64
+                && pthread_create(self.thread, ptr_from_address<u8>(0u64), code, ptr_from_address<u8>(address)) == 0;
+        }
+    }
+
+    pub fn wait(self: &Self) -> void {
+        unsafe {
+            pthread_join(self.thread[0], ptr_from_address<u8>(0u64));
+        }
+    }
+
+    pub fn hold(self: &Self) -> void {
+        unsafe {
+            pthread_mutex_lock(self.lock);
+        }
+    }
+
+    pub fn release(self: &Self) -> void {
+        unsafe {
+            pthread_mutex_unlock(self.lock);
+        }
+    }
+
+    /// @brief Ask for exact timing for the calling thread (QOS_CLASS_USER_INTERACTIVE).
+    pub fn hasten() -> void {
+        unsafe {
+            pthread_set_qos_class_self_np(0x21u32, 0);
+        }
+    }
+
+    pub fn now() -> i64 {
+        var ts: fixedarray<i64, 2> = {};
+        unsafe {
+            clock_gettime(6, &mut ts[0]);
+        }
+        return ts[0] * 1000000000 + ts[1];
+    }
+
+    /// @brief Sleep until the monotonic clock reaches `time`.
+    pub fn sleep_until(time: i64) -> void {
+        let left: i64 = time - Worker::now();
+        if left > 0 {
+            var ts: fixedarray<i64, 2> = [left / 1000000000, left % 1000000000];
+            unsafe {
+                nanosleep(&mut ts[0], ptr_from_address<i64>(0u64));
+            }
         }
     }
 }

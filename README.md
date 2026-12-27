@@ -106,11 +106,12 @@ for both programs.
 - With `--sync 60`, sound is 20% faster and higher, so that music and samples stay in step.
   `--true-pitch` keeps the pitch, but then long samples, like the drum loops of Xenon 2, are cut
   short.
-- `--stats` shows how much sound is waiting and whether there were gaps.
+- `--stats` shows how much sound is waiting, whether there were gaps, and how far the pitch moved
+  in the last second, in hundredths of a semitone.
 
 A four-channel processor written in mlang mixes Paula's channels inside the HAL callback of
-`std::audio`. The machine runs in slices of a millisecond, so its sound is made just before it is
-needed.
+`std::audio`. The machine runs on its own thread in steps of a millisecond, by the clock, so its
+sound is made just before it is needed and goes on when the display stalls.
 
 ### Motion
 

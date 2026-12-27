@@ -3,9 +3,10 @@
 /// as the computer manages.
 ///
 /// The delay is the hardware buffer plus what waits in the mixer's ring. `feed` watches how
-/// much the audio thread leaves over and runs Paula up to 4% faster or slower than the machine to
-/// keep that at a small reserve. That does not change the pitch. The reserve grows when there
-/// was a gap and shrinks again later, but not to a size that turned out to be too small.
+/// much the audio thread leaves over and keeps that at a small reserve by making slightly more
+/// or less sound from the machine. That changes the pitch, so it is limited to what nobody hears:
+/// 0.3%, or 5 cents, and normally far less. The reserve grows when there was a gap and shrinks
+/// again later, but not to a size that turned out to be too small.
 
 mod std::audio;
 mod std::strbuf;
@@ -24,6 +25,9 @@ pub struct Sound {
     var device: AudioController;
     var on: bool;
     var mixer: Mixer;
+    // Lowest and highest share of the last second, for the report.
+    var low_share: f64;
+    var high_share: f64;
     var drives: DriveSound;
     var buffer: i64;
     var rate: f64;
@@ -31,7 +35,11 @@ pub struct Sound {
     var reserve: i64;
     var smallest: i64;
     var calm: i64;
+    var seen_gaps: i64;
     var trim: f64;
+    // Smoothed frames left over, and frames to leave out because there are far too many.
+    var level: f64;
+    var surplus: i64;
     // Paula's frames queued so far, and gaps already dealt with.
     var taken: i64;
     var known_gaps: i64;
@@ -49,8 +57,8 @@ impl Sound {
     pub fn power_on(self: &mut Self) -> void {
         self.mixer.power_on();
         self.drives.power_on(48000.0);
-        self.reserve = 32;
-        self.smallest = 32;
+        self.reserve = 64;
+        self.smallest = 64;
         self.buffer = 64;
         self.rate = 48000.0;
     }
@@ -100,8 +108,9 @@ impl Sound {
     }
 
     // Follow the system's output device, for example when headphones are plugged in.
-    fn check_device(self: &mut Self, now: i64) -> void {
-        if now - self.last_look < 1000000000 {
+    pub fn check_device(self: &mut Self) -> void {
+        let now: i64 = monotonic_ns();
+        if !self.on || now - self.last_look < 1000000000 {
             return;
         }
         self.last_look = now;
@@ -127,15 +136,22 @@ impl Sound {
         let first: i64 = self.taken;
         self.taken = made;
         if self.on {
-            let now: i64 = monotonic_ns();
-            self.check_device(now);
+            let now: i64 = Worker::now();
             // After a stop, for example while the window is moved, there is no use in
             // playing late sound or in judging the gap.
             let resumed: bool = now - self.last_feed > 40000000;
             self.last_feed = now;
             if count <= 8192 && self.mixer.fill() < 4096 {
                 self.drives.play(first, count, steps, step_count);
-                self.mixer.write(frames, first, count, self.drives.out);
+                // After a gap, wait for the reserve instead of running short again at once.
+                let gaps: i64 = self.mixer.gaps();
+                if gaps != self.seen_gaps {
+                    self.seen_gaps = gaps;
+                    self.mixer.hold(self.reserve + self.buffer - self.mixer.fill());
+                }
+                let skip: i64 = self.surplus < count ? self.surplus : count;
+                self.surplus -= skip;
+                self.mixer.write(frames, first + skip, count - skip, self.drives.out);
             }
             let fill: i64 = self.mixer.fill();
             self.longest = fill > self.longest ? fill : self.longest;
@@ -148,7 +164,10 @@ impl Sound {
                 self.correct();
             }
         }
-        return (1.0 + self.trim) / speed;
+        let share: f64 = (1.0 + self.trim) / speed;
+        self.low_share = share < self.low_share || self.low_share == 0.0 ? share : self.low_share;
+        self.high_share = share > self.high_share ? share : self.high_share;
+        return share;
     }
 
     fn correct(self: &mut Self) -> void {
@@ -170,8 +189,15 @@ impl Sound {
         }
         let lowest: i64 = self.mixer.take_lowest();
         if lowest < Mixer::ring_frames() {
-            let wanted: f64 = f64(self.reserve - lowest) * 0.0004;
-            self.trim = wanted > 0.04 ? 0.04 : wanted < -0.04 ? -0.04 : wanted;
+            self.level += (f64(lowest) - self.level) * 0.2;
+            let extra: f64 = self.level - f64(self.reserve);
+            if extra > 960.0 {
+                // 20 ms too many, for example after the device changed.
+                self.surplus = i64(extra);
+                self.level = f64(self.reserve);
+            }
+            let wanted: f64 = (f64(self.reserve) - self.level) * 0.00001;
+            self.trim = wanted > 0.003 ? 0.003 : wanted < -0.003 ? -0.003 : wanted;
         }
     }
 
@@ -180,8 +206,12 @@ impl Sound {
         if !self.on {
             return "no sound";
         }
-        let line: str8 = format!("sound {:.1f} ms queued, {} gaps, {:.0f}%% load",
-                                 f64(self.longest + self.buffer_frames()) * 1000.0 / self.rate, self.gaps,
+        // One percent is 17.3 cents, hundredths of a semitone.
+        let swing: f64 = self.low_share > 0.0 ? (self.high_share / self.low_share - 1.0) * 1731.0 : 0.0;
+        self.low_share = 0.0;
+        self.high_share = 0.0;
+        let line: str8 = format!("sound {:.1f} ms queued, {} gaps, pitch within {:.1f} cents, {:.0f}%% load",
+                                 f64(self.longest + self.buffer_frames()) * 1000.0 / self.rate, self.gaps, swing,
                                  self.device.dsp_load() * 100.0);
         self.longest = 0;
         self.gaps = 0;
