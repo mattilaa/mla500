@@ -140,6 +140,11 @@ full volume. `mla500cli audio-copy NAME` and `audio-copy off` work while the mac
   perfectly even on a 60 or 120 Hz display. It suits games made for US machines.
 
 `mla500cli sync 50` and `sync 60` change the speed while the machine runs.
+
+Some games draw more than an A500 can finish in time, and then stutter as on the real machine.
+`--cpu-speed 4` makes the processor and the blitter four times faster (1 to 8), as an accelerator
+board would. The game itself keeps its speed if it counts frames, but older games may run too fast
+or fail, so the default is 1. `mla500cli cpu-speed 4` changes it while the machine runs.
 `--stats` prints the measured rates.
 
 ### Filters

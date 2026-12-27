@@ -63,6 +63,7 @@ Picture
   set NAME VALUE             scanlines, curvature, mask, glow, softness, vignette,
                              brightness or mouse-speed
   fullscreen on|off
+  cpu-speed TIMES            1 as on an A500, up to 8 times faster
   sync 50|60                 original speed, or 60 frames a second, 20% faster
   screenshot FILE            write a PNG file
 

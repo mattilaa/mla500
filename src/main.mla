@@ -61,6 +61,7 @@ fn main(argc: i32, args: list<str8>) -> i32 {
     ap.flag("headless", "", "Run without a window, controlled by mla500cli");
     ap.flag("demo", "", "Run the built-in scrolling demo instead of a ROM");
     ap.flag("no-slow-ram", "", "Leave out the 512 KB memory expansion (A501), which many games need");
+    ap.option("cpu-speed", "", "Times faster than an A500 the processor and the blitter are, 1-8. For games that were too much for an A500", "1");
     ap.option("sync", "", "Frames a second. 50: original speed; 60: like a US machine, 20% faster and perfectly even", "50");
     ap.flag("true-pitch", "", "With --sync 60, keep the pitch of the sound. Long samples get cut short");
     ap.flag("fullscreen", "", "Start in full screen");
@@ -124,6 +125,10 @@ fn main(argc: i32, args: list<str8>) -> i32 {
     if sync < 0 && len(options.problem) == 0 {
         options.problem = "--sync must be 50 or 60";
     }
+    let cpu_speed: i64 = whole_number(r.get("cpu-speed"), 1, 8);
+    if cpu_speed < 1 {
+        options.problem = "--cpu-speed must be a whole number from 1 to 8";
+    }
     let frames: i64 = whole_number(r.get("frames"), 1, 1000000);
     let height: i64 = whole_number(r.get("height"), 288, 4320);
     if frames < 1 || height < 288 {
@@ -152,6 +157,7 @@ fn main(argc: i32, args: list<str8>) -> i32 {
         return 2;
     }
     var bus: Bus = Bus::amiga(!r.flag("no-slow-ram"));
+    bus.set_speed(cpu_speed);
     if r.flag("demo") {
         Demo::install(&mut bus);
     } else {
