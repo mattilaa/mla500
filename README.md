@@ -9,10 +9,10 @@ For macOS on Apple Silicon. Implemented so far:
 - interrupt controller, PAL raster beam, and CPU waits for DMA
 - copper and bitplane display: low and high resolution, interlace, HAM, half-brite and
   dual playfield
+- blitter: copies, logic, shifts, fills and lines, sharing the bus with the CPU
 - a window locked to the display's refresh, with a tube TV filter
 
-There are no sprites, blitter, sound, disk or input yet. Kickstart 1.3 starts, but its
-"insert disk" picture stays invisible until the blitter that draws it is emulated.
+There are no sprites, sound, disk or input yet. Kickstart 1.3 starts and asks for a disk.
 
 ## Build
 
@@ -77,7 +77,7 @@ builds and tests every pull request and `main`.
 
 ## Layout
 
-- `src/amiga/`: bus, memory map and master clock; CIAs; custom chips
+- `src/amiga/`: bus, memory map and master clock; CIAs; custom chips; blitter
 - `src/m68k/`: 68000 state and exceptions, addressing modes, arithmetic, decoding
 - `src/video/`: window, Metal filter shader and frame pacing
 - `src/demo.mla`: the built-in demo
