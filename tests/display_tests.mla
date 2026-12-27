@@ -1,0 +1,296 @@
+/// \file display_tests.mla
+/// \brief Copper programs and bitplane display, checked by their pixels.
+
+mod std::testing;
+mod amiga::bus;
+mod amiga::custom;
+mod m68k::cpu;
+mod m68k::ea;
+mod m68k::decode;
+mod demo;
+use std::testing::*;
+use amiga::bus::*;
+use amiga::custom::*;
+use m68k::cpu::*;
+use m68k::ea::*;
+use m68k::decode::*;
+use demo::*;
+
+fn same(expected: u32, actual: u32) -> void {
+    expect_eq_i64(i64(expected), i64(actual));
+}
+
+fn reg(b: &mut Bus, offset: u32, value: u32) -> void {
+    b.poke16(0xDFF000u32 + offset, value);
+}
+
+fn words(b: &mut Bus, addr: u32, data: list<i32>) -> void {
+    var at: u32 = addr;
+    for word in data {
+        b.poke16(at, u32(word));
+        at += 2u32;
+    }
+}
+
+/// @brief RAM at 0, copper list at 1000 (ends immediately), standard 320 x 256 window.
+fn machine() -> Bus {
+    var b: Bus = Bus::amiga(false);
+    b.poke16(0xBFE200u32, 3u32);
+    b.poke16(0xBFE000u32, 2u32);
+    words(&mut b, 0x1000u32, [0xFFFF, 0xFFFE]);
+    reg(&mut b, 0x080u32, 0u32);
+    reg(&mut b, 0x082u32, 0x1000u32);
+    reg(&mut b, 0x08Eu32, 0x2C81u32);
+    reg(&mut b, 0x090u32, 0x2CC1u32);
+    reg(&mut b, 0x092u32, 0x0038u32);
+    reg(&mut b, 0x094u32, 0x00D0u32);
+    reg(&mut b, 0x180u32, 0x000u32);
+    reg(&mut b, 0x182u32, 0xF00u32);
+    reg(&mut b, 0x184u32, 0x0F0u32);
+    return b;
+}
+
+// Run to the start of the next frame, `count` times.
+fn frames(b: &mut Bus, count: i64) -> void {
+    let end: i64 = b.custom.frames + count;
+    while b.custom.frames < end {
+        b.idle(2u32);
+    }
+}
+
+/// @brief Pixel of the finished picture. x is in high resolution pixels and y in lines,
+/// both from the top left corner of the standard window.
+fn pixel(b: &Bus, x: i64, y: i64) -> u32 {
+    unsafe {
+        return b.custom.shown[(y + 19) * 720 + 40 + x] & 0xFFFFFFu32;
+    }
+}
+
+#[test]
+fn test_rgb_expansion() -> void {
+    same(0xFF1188FFu32, Custom::rgb(0x18Fu32));
+}
+
+#[test]
+fn test_copper_splits_the_background() -> void {
+    var b: Bus = machine();
+    // Red from the top, green from line 64, blue from the middle of line 65.
+    words(&mut b, 0x1000u32, [0x0180, 0x0F00, 0x6401, 0xFFFE, 0x0180, 0x00F0,
+                              0x6581, 0xFFFE, 0x0180, 0x000F, 0xFFFF, 0xFFFE]);
+    reg(&mut b, 0x096u32, 0x8280u32);
+    frames(&mut b, 2);
+    same(0xFF0000u32, pixel(&b, 0, 0x63 - 0x2C));
+    same(0x00FF00u32, pixel(&b, 0, 0x64 - 0x2C));
+    same(0x00FF00u32, pixel(&b, 0, 0x65 - 0x2C));
+    same(0x0000FFu32, pixel(&b, 639, 0x65 - 0x2C));
+    same(0x0000FFu32, pixel(&b, 0, 0x66 - 0x2C));
+    // The change happens shortly after clock 80 (four pixels per clock, window at 40.5).
+    var x: i64 = 0;
+    while pixel(&b, x, 0x65 - 0x2C) == 0x00FF00u32 && x < 640 {
+        x += 1;
+    }
+    expect_true(x > (0x80 - 0x41) * 4 && x < (0x90 - 0x41) * 4);
+}
+
+#[test]
+fn test_copper_waits_past_line_255() -> void {
+    var b: Bus = machine();
+    words(&mut b, 0x1000u32, [0x0180, 0x0F00, 0xFFDF, 0xFFFE, 0x1001, 0xFFFE,
+                              0x0180, 0x00F0, 0xFFFF, 0xFFFE]);
+    reg(&mut b, 0x096u32, 0x8280u32);
+    frames(&mut b, 2);
+    same(0xFF0000u32, pixel(&b, 0, 0x10F - 0x2C));
+    same(0x00FF00u32, pixel(&b, 0, 0x110 - 0x2C));
+}
+
+#[test]
+fn test_copper_skip_and_second_list() -> void {
+    var b: Bus = machine();
+    // SKIP past line 0 is false at the top, so the jump to list 2 is taken.
+    words(&mut b, 0x1000u32, [0x5001, 0xFFFF, 0x008A, 0x0000, 0x0180, 0x0F00, 0xFFFF, 0xFFFE]);
+    words(&mut b, 0x1100u32, [0x0180, 0x000F, 0xFFFF, 0xFFFE]);
+    reg(&mut b, 0x084u32, 0u32);
+    reg(&mut b, 0x086u32, 0x1100u32);
+    reg(&mut b, 0x096u32, 0x8280u32);
+    frames(&mut b, 2);
+    same(0x0000FFu32, pixel(&b, 0, 0));
+}
+
+#[test]
+fn test_copper_cannot_write_protected_registers() -> void {
+    var b: Bus = machine();
+    words(&mut b, 0x1000u32, [0x0180, 0x0F00, 0x0040, 0x0000, 0x0180, 0x00F0, 0xFFFF, 0xFFFE]);
+    reg(&mut b, 0x096u32, 0x8280u32);
+    frames(&mut b, 2);
+    same(0xFF0000u32, pixel(&b, 0, 0));
+}
+
+// Bitplane pointers are reloaded by the copper every frame, as real programs do.
+fn planes(b: &mut Bus, control: i32) -> void {
+    words(&mut b, 0x1000u32, [0x00E0, 0x0000, 0x00E2, 0x2000, 0x00E4, 0x0000, 0x00E6, 0x6000, 0xFFFF, 0xFFFE]);
+    b.poke16(0xDFF100u32, u32(control));
+    b.poke16(0xDFF096u32, 0x8380u32);
+}
+
+#[test]
+fn test_low_resolution_pixels_and_window() -> void {
+    var b: Bus = machine();
+    // First word of line 0: pixels 0 and 15 of plane 1, pixel 1 of plane 2.
+    b.poke16(0x2000u32, 0x8001u32);
+    b.poke16(0x6000u32, 0x4000u32);
+    // Last pixel of line 0, first of line 1, last of line 255.
+    b.poke16(0x2000u32 + 38u32, 0x0001u32);
+    b.poke16(0x2000u32 + 40u32, 0x8000u32);
+    b.poke16(0x2000u32 + 256u32 * 40u32 - 2u32, 0x0001u32);
+    planes(&mut b, 0x2200);
+    frames(&mut b, 2);
+    same(0x000000u32, pixel(&b, -1, 0));
+    same(0xFF0000u32, pixel(&b, 0, 0));
+    same(0xFF0000u32, pixel(&b, 1, 0));
+    same(0x00FF00u32, pixel(&b, 2, 0));
+    same(0x00FF00u32, pixel(&b, 3, 0));
+    same(0x000000u32, pixel(&b, 4, 0));
+    same(0xFF0000u32, pixel(&b, 30, 0));
+    same(0xFF0000u32, pixel(&b, 638, 0));
+    same(0xFF0000u32, pixel(&b, 639, 0));
+    same(0x000000u32, pixel(&b, 640, 0));
+    same(0xFF0000u32, pixel(&b, 0, 1));
+    same(0xFF0000u32, pixel(&b, 639, 255));
+}
+
+#[test]
+fn test_scroll_moves_odd_and_even_planes_separately() -> void {
+    var b: Bus = machine();
+    b.poke16(0x2000u32, 0x8000u32);
+    b.poke16(0x6000u32, 0x8000u32);
+    planes(&mut b, 0x2200);
+    reg(&mut b, 0x102u32, 0x0053u32);
+    frames(&mut b, 2);
+    same(0x000000u32, pixel(&b, 0, 0));
+    same(0xFF0000u32, pixel(&b, 6, 0));
+    same(0x00FF00u32, pixel(&b, 10, 0));
+}
+
+#[test]
+fn test_modulo_skips_words() -> void {
+    var b: Bus = machine();
+    b.poke16(0x2000u32 + 60u32, 0x8000u32);
+    planes(&mut b, 0x1200);
+    reg(&mut b, 0x108u32, 20u32);
+    frames(&mut b, 2);
+    same(0xFF0000u32, pixel(&b, 0, 1));
+    // A negative modulo repeats the same line.
+    b.poke16(0x2000u32, 0x8000u32);
+    reg(&mut b, 0x108u32, 0xFFD8u32);
+    frames(&mut b, 2);
+    same(0xFF0000u32, pixel(&b, 0, 0));
+    same(0xFF0000u32, pixel(&b, 0, 200));
+}
+
+#[test]
+fn test_high_resolution() -> void {
+    var b: Bus = machine();
+    reg(&mut b, 0x092u32, 0x003Cu32);
+    reg(&mut b, 0x094u32, 0x00D4u32);
+    b.poke16(0x2000u32, 0xA000u32);
+    b.poke16(0x2000u32 + 78u32, 0x0001u32);
+    b.poke16(0x2000u32 + 80u32, 0x8000u32);
+    planes(&mut b, 0x9200);
+    frames(&mut b, 2);
+    same(0xFF0000u32, pixel(&b, 0, 0));
+    same(0x000000u32, pixel(&b, 1, 0));
+    same(0xFF0000u32, pixel(&b, 2, 0));
+    same(0xFF0000u32, pixel(&b, 639, 0));
+    same(0xFF0000u32, pixel(&b, 0, 1));
+    // High resolution lines are opaque; low resolution ones have alpha FE.
+    unsafe {
+        same(0xFFu32, b.custom.shown[19 * 720 + 40] >> 24);
+        b.custom.regs[0x100 / 2] = 0x1200u16;
+        frames(&mut b, 2);
+        same(0xFEu32, b.custom.shown[19 * 720 + 40] >> 24);
+    }
+}
+
+// Every plane shows the same word, with BPLCON1 zero: used through colour arithmetic below.
+fn one_pixel(b: &mut Bus, value: u32) -> void {
+    var list_at: u32 = 0x1000u32;
+    var plane: u32 = 0u32;
+    while plane < 6u32 {
+        b.poke16(list_at, 0x0E0u32 + plane * 4u32);
+        b.poke16(list_at + 2u32, 0u32);
+        b.poke16(list_at + 4u32, 0x0E2u32 + plane * 4u32);
+        b.poke16(list_at + 6u32, 0x2000u32 + plane * 0x100u32);
+        b.poke16(0x2000u32 + plane * 0x100u32, ((value >> plane) & 1u32) * 0x8000u32);
+        list_at += 8u32;
+        plane += 1u32;
+    }
+    b.poke16(list_at, 0xFFFFu32);
+    b.poke16(list_at + 2u32, 0xFFFEu32);
+    b.poke16(0xDFF096u32, 0x8380u32);
+}
+
+#[test]
+fn test_half_brite() -> void {
+    var b: Bus = machine();
+    reg(&mut b, 0x100u32, 0x6200u32);
+    one_pixel(&mut b, 33u32);
+    frames(&mut b, 2);
+    same(0x770000u32, pixel(&b, 0, 0));
+}
+
+#[test]
+fn test_hold_and_modify() -> void {
+    var b: Bus = machine();
+    reg(&mut b, 0x100u32, 0x6A00u32);
+    reg(&mut b, 0x180u32, 0x123u32);
+    one_pixel(&mut b, 0x2Au32);
+    frames(&mut b, 2);
+    // Red becomes A; green and blue are held from the background.
+    same(0xAA2233u32, pixel(&b, 0, 0));
+    one_pixel(&mut b, 0x1Bu32);
+    frames(&mut b, 2);
+    same(0x1122BBu32, pixel(&b, 0, 0));
+    one_pixel(&mut b, 0x3Cu32);
+    frames(&mut b, 2);
+    same(0x11CC33u32, pixel(&b, 0, 0));
+}
+
+#[test]
+fn test_dual_playfield_priority() -> void {
+    var b: Bus = machine();
+    reg(&mut b, 0x100u32, 0x6600u32);
+    reg(&mut b, 0x192u32, 0x00Fu32);
+    // Playfield 1 pixel 1 (plane 1) and playfield 2 pixel 1 (plane 2) overlap.
+    one_pixel(&mut b, 3u32);
+    frames(&mut b, 2);
+    same(0xFF0000u32, pixel(&b, 0, 0));
+    reg(&mut b, 0x104u32, 0x0040u32);
+    frames(&mut b, 2);
+    same(0x0000FFu32, pixel(&b, 0, 0));
+}
+
+#[test]
+fn test_demo_scrolls_two_pixels_a_frame() -> void {
+    var bus: Bus = Bus::amiga(false);
+    Demo::install(&mut bus);
+    var c: Cpu = Cpu::new(bus);
+    c.reset();
+    // Left edge of the white letter M in line 110 of the window, in high resolution pixels.
+    var last: i64 = -1;
+    var frame: i64 = 2;
+    while frame < 24 {
+        while c.bus.custom.frames < frame {
+            c.step();
+        }
+        var x: i64 = 0;
+        while x < 640 && pixel(&c.bus, x, 110) != 0xFFFFFFu32 {
+            x += 1;
+        }
+        expect_true(x < 640);
+        if last >= 0 {
+            expect_eq_i64(last - 4, x);
+        }
+        last = x;
+        frame += 1;
+    }
+}

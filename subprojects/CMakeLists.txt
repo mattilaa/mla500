@@ -37,6 +37,35 @@ ExternalProject_Add(mlang
 
 set(MLANG_EXECUTABLE "${MLANG_INSTALL_DIR}/bin/mlang" PARENT_SCOPE)
 
+# Window, input and GPU access. Only the parts mla500 uses are built.
+set(SDL_VERSION "3.4.22")
+set(SDL_INSTALL_DIR "${CMAKE_BINARY_DIR}/subprojects/sdl-install")
+ExternalProject_Add(sdl
+    URL "https://github.com/libsdl-org/SDL/releases/download/release-${SDL_VERSION}/SDL3-${SDL_VERSION}.tar.gz"
+    URL_HASH "SHA256=60311d7eb782ba4db8dcf29c01c25e04071973a464a31dd96016dcdbe3ec9427"
+    DOWNLOAD_EXTRACT_TIMESTAMP ON
+    DOWNLOAD_DIR "${CMAKE_BINARY_DIR}/subprojects/download"
+    SOURCE_DIR "${CMAKE_CURRENT_SOURCE_DIR}/sdl"
+    BINARY_DIR "${CMAKE_BINARY_DIR}/subprojects/sdl-build"
+    INSTALL_DIR "${SDL_INSTALL_DIR}"
+    CMAKE_ARGS
+        -DCMAKE_BUILD_TYPE=Release
+        -DCMAKE_INSTALL_PREFIX=<INSTALL_DIR>
+        -DSDL_SHARED=ON
+        -DSDL_STATIC=OFF
+        -DSDL_TEST_LIBRARY=OFF
+        -DSDL_TESTS=OFF
+        -DSDL_EXAMPLES=OFF
+        -DSDL_INSTALL_DOCS=OFF
+        -DSDL_CAMERA=OFF
+        -DSDL_HAPTIC=OFF
+        -DSDL_SENSOR=OFF
+    BUILD_COMMAND ${CMAKE_COMMAND} --build <BINARY_DIR> --config Release --parallel
+    INSTALL_COMMAND ${CMAKE_COMMAND} --install <BINARY_DIR> --config Release
+    BUILD_BYPRODUCTS "${SDL_INSTALL_DIR}/lib/libSDL3.dylib"
+)
+set(SDL_LIBRARY_DIR "${SDL_INSTALL_DIR}/lib" PARENT_SCOPE)
+
 if(MLA500_CPU_VECTORS)
     # 68000 single-instruction tests (MIT licence), data only.
     set(M68K_VECTORS_REV 64b253116a3de04aaac4346c43680960dc9b67e5)
