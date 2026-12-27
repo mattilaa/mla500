@@ -1,0 +1,280 @@
+/// \file bus.mla
+/// \brief A500 address decoding and bus timing.
+///
+/// The 24-bit address space is split into 256 banks of 64 KB. All memory lives in
+/// one allocation, and a bank is either an offset into it or a device. Every
+/// access advances `cycles`, so chip-RAM contention can be added here later.
+///
+/// An optional log records each bus cycle for the 68000 vector tests.
+
+mod amiga::sys;
+mod amiga::cia;
+mod amiga::custom;
+use amiga::sys::*;
+use amiga::cia::*;
+use amiga::custom::*;
+
+enum BankKind : i32 { Unmapped = 0, Ram = 1, Rom = 2, CiaPair = 3, CustomChips = 4 };
+
+pub struct Bus {
+    var mem: ptr<u8>;
+    var kind: fixedarray<i32, 256>;
+    var base: fixedarray<i64, 256>;
+    var cycles: i64;
+    var overlay: bool;
+    var slow_ram: bool;
+    var flat: bool;
+    var cia_a: Cia;
+    var cia_b: Cia;
+    var custom: Custom;
+    // Log entries are 7 words: kind, cycles, function code, address, data, UDS, LDS.
+    var log: ptr<u32>;
+    var log_on: bool;
+    var log_count: i64;
+};
+
+// Offsets into Bus.mem: chip RAM, then slow RAM, then ROM (512 KB each).
+fn slow_offset() -> i64 { return 0x80000; }
+fn rom_offset() -> i64 { return 0x100000; }
+
+impl Bus {
+    /// @brief An A500 with 512 KB chip RAM, optional 512 KB slow RAM and an empty ROM.
+    pub fn amiga(slow_ram: bool) -> Bus {
+        var b: Bus {};
+        b.mem = alloc_bytes(0x180000);
+        b.slow_ram = slow_ram;
+        b.map_all();
+        return b;
+    }
+
+    /// @brief 16 MB of plain RAM and no devices, for CPU tests.
+    pub fn flat_ram() -> Bus {
+        var b: Bus {};
+        b.mem = alloc_bytes(0x1000000);
+        b.flat = true;
+        b.map_all();
+        return b;
+    }
+
+    fn map_banks(self: &mut Self, first: i64, last: i64, kind: i32, offset: i64, wrap: i64) -> void {
+        var bank: i64 = first;
+        while bank <= last {
+            self.kind[bank] = kind;
+            self.base[bank] = offset + ((bank - first) % wrap) * 65536;
+            bank += 1;
+        }
+    }
+
+    fn map_all(self: &mut Self) -> void {
+        if self.flat {
+            self.map_banks(0, 255, 1, 0, 256);
+            return;
+        }
+        self.map_banks(0, 255, 0, 0, 1);
+        self.map_banks(0x00, 0x1F, 1, 0, 8);
+        self.map_banks(0xBF, 0xBF, 3, 0, 1);
+        // The custom registers are only partly decoded: without slow RAM they also
+        // appear at C00000, which is how Kickstart detects that none is fitted.
+        self.map_banks(0xC0, 0xDF, 4, 0, 1);
+        if self.slow_ram {
+            self.map_banks(0xC0, 0xC7, 1, slow_offset(), 8);
+        }
+        self.map_banks(0xF8, 0xFF, 2, rom_offset(), 8);
+        self.overlay = false;
+        self.update_overlay();
+    }
+
+    /// @brief CIA-A port A bit 0 (OVL). It is high after reset and maps ROM at 0.
+    fn update_overlay(self: &mut Self) -> void {
+        let wanted: bool = (self.cia_a.port(0) & 1u32) != 0u32;
+        if wanted == self.overlay {
+            return;
+        }
+        self.overlay = wanted;
+        if wanted {
+            self.map_banks(0x00, 0x07, 2, rom_offset(), 8);
+        } else {
+            self.map_banks(0x00, 0x07, 1, 0, 8);
+        }
+    }
+
+    /// @brief The RESET line: devices return to power-on state, memory is kept.
+    pub fn reset_devices(self: &mut Self) -> void {
+        if self.flat {
+            return;
+        }
+        self.cia_a.reset();
+        self.cia_b.reset();
+        self.custom.reset();
+        self.update_overlay();
+    }
+
+    /// @brief Install a 256 KB (mirrored) or 512 KB Kickstart image from a file.
+    /// Returns an empty string, or the reason it was rejected.
+    pub fn load_rom(self: &mut Self, path: str8) -> str8 {
+        let image: ptr<u8> = alloc_bytes(0x80001);
+        let size: i64 = read_file(path, image, 0x80001);
+        if size < 0 {
+            return "cannot open the ROM file";
+        }
+        if size != 0x40000 && size != 0x80000 {
+            return "a Kickstart ROM must be exactly 256 KB or 512 KB";
+        }
+        var k: i64 = 0;
+        unsafe {
+            while k < 0x80000 {
+                self.mem[rom_offset() + k] = image[k % size];
+                k += 1;
+            }
+        }
+        return "";
+    }
+
+    /// @brief Store a ROM word directly (tests build small ROMs with this).
+    pub fn poke_rom(self: &mut Self, offset: i64, value: u32) -> void {
+        unsafe {
+            self.mem[rom_offset() + offset] = u8((value >> 8) & 255u32);
+            self.mem[rom_offset() + offset + 1] = u8(value & 255u32);
+        }
+    }
+
+    pub fn enable_log(self: &mut Self) -> void {
+        unsafe {
+            self.log = ptr_from_address<u32>(ptr_address(alloc_bytes(1024 * 28)));
+        }
+        self.log_on = true;
+    }
+
+    pub fn log_entry(self: &mut Self, kind: u32, cycles: u32, fc: u32, addr: u32, data: u32,
+                     uds: u32, lds: u32) -> void {
+        if self.log_count >= 1024 {
+            return;
+        }
+        let at: i64 = self.log_count * 7;
+        unsafe {
+            // Neighbouring idle periods count as one.
+            if kind == 0u32 && self.log_count > 0 && self.log[at - 7] == 0u32 {
+                self.log[at - 6] = self.log[at - 6] + cycles;
+                return;
+            }
+            self.log[at] = kind;
+            self.log[at + 1] = cycles;
+            self.log[at + 2] = fc;
+            self.log[at + 3] = addr & 0xFFFFFEu32;
+            self.log[at + 4] = data;
+            self.log[at + 5] = uds;
+            self.log[at + 6] = lds;
+        }
+        self.log_count += 1;
+    }
+
+    /// @brief Internal CPU cycles during which the bus is free.
+    pub fn idle(self: &mut Self, count: u32) -> void {
+        self.cycles += i64(count);
+        if self.log_on {
+            self.log_entry(0u32, count, 0u32, 0u32, 0u32, 0u32, 0u32);
+        }
+    }
+
+    /// @brief Read a word without timing or logging. Device reads can have side effects.
+    pub fn peek16(self: &mut Self, addr: u32) -> u32 {
+        let bank: i64 = i64((addr >> 16) & 255u32);
+        let kind: i32 = self.kind[bank];
+        if kind == 1 || kind == 2 {
+            let at: i64 = self.base[bank] + i64(addr & 0xFFFEu32);
+            unsafe {
+                return (u32(self.mem[at]) << 8) | u32(self.mem[at + 1]);
+            }
+        }
+        if kind == 3 {
+            return (self.cia_read(addr, true) << 8) | self.cia_read(addr, false);
+        }
+        if kind == 4 {
+            return self.custom.read(addr);
+        }
+        return 0xFFFFu32;
+    }
+
+    // CIA-B answers on the high byte when A13 is low, CIA-A on the low byte when A12 is low.
+    fn cia_read(self: &mut Self, addr: u32, high: bool) -> u32 {
+        let reg: i64 = i64((addr >> 8) & 15u32);
+        if high {
+            return (addr & 0x2000u32) == 0u32 ? self.cia_b.read(reg) : 255u32;
+        }
+        return (addr & 0x1000u32) == 0u32 ? self.cia_a.read(reg) : 255u32;
+    }
+
+    /// @brief Write the selected byte lanes of a word without timing or logging.
+    pub fn poke_lanes(self: &mut Self, addr: u32, value: u32, high: bool, low: bool) -> void {
+        let bank: i64 = i64((addr >> 16) & 255u32);
+        let kind: i32 = self.kind[bank];
+        if kind == 1 {
+            let at: i64 = self.base[bank] + i64(addr & 0xFFFEu32);
+            unsafe {
+                if high {
+                    self.mem[at] = u8((value >> 8) & 255u32);
+                }
+                if low {
+                    self.mem[at + 1] = u8(value & 255u32);
+                }
+            }
+            return;
+        }
+        if kind == 3 {
+            let reg: i64 = i64((addr >> 8) & 15u32);
+            if high && (addr & 0x2000u32) == 0u32 {
+                self.cia_b.write(reg, value >> 8);
+            }
+            if low && (addr & 0x1000u32) == 0u32 {
+                self.cia_a.write(reg, value);
+                self.update_overlay();
+            }
+            return;
+        }
+        if kind == 4 {
+            // The chips ignore the byte strobes; the 68000 repeats a byte on both lanes.
+            self.custom.write(addr, value);
+        }
+    }
+
+    pub fn poke16(self: &mut Self, addr: u32, value: u32) -> void {
+        self.poke_lanes(addr, value, true, true);
+    }
+
+    pub fn read16(self: &mut Self, addr: u32, fc: u32) -> u32 {
+        self.cycles += 4;
+        let value: u32 = self.peek16(addr);
+        if self.log_on {
+            self.log_entry(2u32, 4u32, fc, addr, value, 1u32, 1u32);
+        }
+        return value;
+    }
+
+    pub fn write16(self: &mut Self, addr: u32, value: u32, fc: u32) -> void {
+        self.cycles += 4;
+        self.poke_lanes(addr, value, true, true);
+        if self.log_on {
+            self.log_entry(1u32, 4u32, fc, addr, value & 0xFFFFu32, 1u32, 1u32);
+        }
+    }
+
+    pub fn read8(self: &mut Self, addr: u32, fc: u32) -> u32 {
+        self.cycles += 4;
+        let word: u32 = self.peek16(addr);
+        let odd: u32 = addr & 1u32;
+        if self.log_on {
+            self.log_entry(2u32, 4u32, fc, addr, word, 1u32 - odd, odd);
+        }
+        return odd != 0u32 ? word & 255u32 : word >> 8;
+    }
+
+    pub fn write8(self: &mut Self, addr: u32, value: u32, fc: u32) -> void {
+        self.cycles += 4;
+        let odd: u32 = addr & 1u32;
+        let both: u32 = (value & 255u32) * 257u32;
+        self.poke_lanes(addr, both, odd == 0u32, odd != 0u32);
+        if self.log_on {
+            self.log_entry(1u32, 4u32, fc, addr, both, 1u32 - odd, odd);
+        }
+    }
+}

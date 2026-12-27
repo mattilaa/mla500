@@ -1,0 +1,300 @@
+/// \file m68k_vectors.mla
+/// \brief Runs one file of SingleStepTests/m68000 vectors against the CPU core.
+///
+///     m68k_vectors FILE.json.bin [failures to print, default 5]
+///
+/// Each case is one instruction on 16 MB of flat RAM. Registers, SR, PC, prefetch
+/// queue, RAM, total cycles and every bus transaction in order must match. The file
+/// layout is documented by decode.py in the vector repository.
+
+mod std::strbuf;
+mod amiga::sys;
+mod amiga::bus;
+mod m68k::cpu;
+mod m68k::ea;
+mod m68k::decode;
+use std::strbuf::*;
+use amiga::sys::*;
+use amiga::bus::*;
+use m68k::cpu::*;
+use m68k::ea::*;
+use m68k::decode::*;
+
+extern fn atoi(text: str8) -> i32;
+
+struct Reader {
+    var data: ptr<u8>;
+    var at: i64;
+};
+
+impl Reader {
+    fn byte(self: &mut Self) -> u32 {
+        unsafe {
+            let v: u32 = u32(self.data[self.at]);
+            self.at += 1;
+            return v;
+        }
+    }
+    fn half(self: &mut Self) -> u32 {
+        let low: u32 = self.byte();
+        return low | (self.byte() << 8);
+    }
+    fn word(self: &mut Self) -> u32 {
+        let low: u32 = self.half();
+        return low | (self.half() << 16);
+    }
+    // Section header: byte count, then a magic number.
+    fn section(self: &mut Self, magic: u32) -> bool {
+        self.word();
+        return self.word() == magic;
+    }
+}
+
+// 19 registers (D0-D7, A0-A6, USP, SSP, SR, PC) and the two queue words.
+struct State {
+    var v: fixedarray<u32, 21>;
+};
+
+fn state_name(index: i64) -> str8 {
+    if index < 8 { return format!("d{}", index); }
+    if index < 15 { return format!("a{}", index - 8); }
+    let names: fixedarray<str8, 6> = ["usp", "ssp", "sr", "pc", "ir", "irc"];
+    return names[index - 15];
+}
+
+fn load_state(cpu: &mut Cpu, s: &State) -> void {
+    cpu.sr = s.v[17];
+    var k: i64 = 0;
+    while k < 15 {
+        cpu.r[k] = s.v[k];
+        k += 1;
+    }
+    cpu.usp = s.v[15];
+    cpu.ssp = s.v[16];
+    cpu.r[15] = (cpu.sr & 0x2000u32) != 0u32 ? s.v[16] : s.v[15];
+    cpu.pc = s.v[18];
+    cpu.ir = s.v[19];
+    cpu.irc = s.v[20];
+    cpu.stopped = false;
+    cpu.halted = false;
+    cpu.fault = false;
+}
+
+fn save_state(cpu: &Cpu) -> State {
+    var s: State {};
+    var k: i64 = 0;
+    while k < 15 {
+        s.v[k] = cpu.r[k];
+        k += 1;
+    }
+    let system: bool = (cpu.sr & 0x2000u32) != 0u32;
+    s.v[15] = system ? cpu.usp : cpu.r[15];
+    s.v[16] = system ? cpu.r[15] : cpu.ssp;
+    s.v[17] = cpu.sr;
+    s.v[18] = cpu.pc;
+    s.v[19] = cpu.ir;
+    s.v[20] = cpu.irc;
+    return s;
+}
+
+fn bus_text(kind: u32, cycles: u32, fc: u32, addr: u32, data: u32, uds: u32, lds: u32) -> str8 {
+    if kind == 0u32 {
+        return format!("n{}", cycles);
+    }
+    let names: fixedarray<str8, 6> = ["n", "w", "r", "t", "re", "we"];
+    let lanes: str8 = uds + lds == 2u32 ? "" : (uds == 1u32 ? "U" : "L");
+    return format!("{}{}:{}={}{}", names[i64(kind)], fc, hex(addr, 6), hex(data, 4), lanes);
+}
+
+fn main(argc: i32, args: list<str8>) -> i32 {
+    if argc < 2 {
+        eprintln!("usage: m68k_vectors FILE.json.bin [failures to print]");
+        return 2;
+    }
+    let show: i64 = argc > 2 ? i64(atoi(args[2])) : 5;
+    let limit: i64 = 0x1000000;
+    var r: Reader = Reader { data: alloc_bytes(limit), at: 0 };
+    let size: i64 = read_file(args[1], r.data, limit);
+    if size < 8 || r.word() != 0x1A3F5D71u32 {
+        eprintln!("error: {} is not a vector file", args[1]);
+        return 2;
+    }
+    let total: i64 = i64(r.word());
+    var cpu: Cpu = Cpu::new(Bus::flat_ram());
+    cpu.bus.enable_log();
+    var failed: i64 = 0;
+    var bad_registers: i64 = 0;
+    var bad_ram: i64 = 0;
+    var bad_cycles: i64 = 0;
+    var bad_bus: i64 = 0;
+
+    var n: i64 = 0;
+    while n < total {
+        if !r.section(0xABC12367u32) || !r.section(0x89ABCDEFu32) {
+            eprintln!("error: corrupt vector file at byte {}", r.at);
+            return 2;
+        }
+        let name_length: i64 = i64(r.word());
+        var name: str8 = "";
+        let name_at: i64 = r.at;
+        r.at += name_length;
+
+        var before: State {};
+        var after: State {};
+        r.section(0x01234567u32);
+        var k: i64 = 0;
+        while k < 21 {
+            before.v[k] = r.word();
+            k += 1;
+        }
+        let rams_at: i64 = r.at;
+        var rams: i64 = i64(r.word());
+        while rams > 0 {
+            let addr: u32 = r.word();
+            let value: u32 = r.half();
+            cpu.bus.poke16(addr, value);
+            rams -= 1;
+        }
+        load_state(&mut cpu, &before);
+        cpu.bus.log_count = 0;
+        let start: i64 = cpu.bus.cycles;
+        cpu.execute();
+        let cycles: i64 = cpu.bus.cycles - start;
+        let got: State = save_state(&cpu);
+
+        r.section(0x01234567u32);
+        k = 0;
+        while k < 21 {
+            after.v[k] = r.word();
+            k += 1;
+        }
+        var notes: str8 = "";
+        var register_ok: bool = true;
+        k = 0;
+        while k < 21 {
+            if got.v[k] != after.v[k] {
+                register_ok = false;
+                if failed < show {
+                    notes = format!("{}  {}: got {} want {}\n", notes, state_name(k), hex(got.v[k], 8), hex(after.v[k], 8));
+                }
+            }
+            k += 1;
+        }
+        var ram_ok: bool = true;
+        rams = i64(r.word());
+        while rams > 0 {
+            let addr: u32 = r.word();
+            let value: u32 = r.half();
+            let have: u32 = cpu.bus.peek16(addr);
+            if have != value {
+                ram_ok = false;
+                if failed < show {
+                    notes = format!("{}  ram {}: got {} want {}\n", notes, hex(addr, 6), hex(have, 4), hex(value, 4));
+                }
+            }
+            rams -= 1;
+        }
+
+        r.section(0x456789ABu32);
+        let want_cycles: i64 = i64(r.word());
+        let count: i64 = i64(r.word());
+        var bus_ok: bool = count == cpu.bus.log_count;
+        var want_text: str8 = "";
+        k = 0;
+        while k < count {
+            let kind: u32 = r.byte();
+            let length: u32 = r.word();
+            var fc: u32 = 0u32;
+            var addr: u32 = 0u32;
+            var data: u32 = 0u32;
+            var uds: u32 = 0u32;
+            var lds: u32 = 0u32;
+            if kind != 0u32 {
+                fc = r.word();
+                addr = r.word();
+                data = r.word();
+                uds = r.word();
+                lds = r.word();
+            }
+            if k < cpu.bus.log_count {
+                let at: i64 = k * 7;
+                // Byte cycles only define the lane they use. The data of a read that
+                // faulted is not compared, because that read never reaches the bus.
+                let mask: u32 = (uds != 0u32 ? 0xFF00u32 : 0u32) | (lds != 0u32 ? 0xFFu32 : 0u32);
+                unsafe {
+                    let log: ptr<u32> = cpu.bus.log;
+                    if log[at] != kind || log[at + 1] != length || log[at + 2] != fc
+                        || log[at + 3] != (addr & 0xFFFFFEu32) || log[at + 5] != uds || log[at + 6] != lds
+                        || (kind != 4u32 && ((log[at + 4] ^ data) & mask) != 0u32) {
+                        bus_ok = false;
+                    }
+                }
+            }
+            if failed < show {
+                want_text = format!("{} {}", want_text, bus_text(kind, length, fc, addr, data, uds, lds));
+            }
+            k += 1;
+        }
+        let cycles_ok: bool = cycles == want_cycles;
+        if !register_ok || !ram_ok || !cycles_ok || !bus_ok {
+            if failed < show {
+                let text: StringBuilder = builder_new(name_length + 1);
+                k = 0;
+                unsafe {
+                    while k < name_length {
+                        builder_append_char(text, i32(r.data[name_at + k]));
+                        k += 1;
+                    }
+                }
+                name = builder_take_string(text);
+                println!("FAIL {} (pc {} sr {})", name, hex(before.v[18], 8), hex(before.v[17], 4));
+                print!("{}", notes);
+                if !cycles_ok {
+                    println!("  cycles: got {} want {}", cycles, want_cycles);
+                }
+                if !bus_ok {
+                    var got_text: str8 = "";
+                    k = 0;
+                    while k < cpu.bus.log_count {
+                        let at: i64 = k * 7;
+                        unsafe {
+                            let log: ptr<u32> = cpu.bus.log;
+                            got_text = format!("{} {}", got_text, bus_text(log[at], log[at + 1], log[at + 2], log[at + 3], log[at + 4], log[at + 5], log[at + 6]));
+                        }
+                        k += 1;
+                    }
+                    println!("  bus got {}", got_text);
+                    println!("  bus want{}", want_text);
+                }
+            }
+            failed += 1;
+            bad_registers += register_ok ? 0 : 1;
+            bad_ram += ram_ok ? 0 : 1;
+            bad_cycles += cycles_ok ? 0 : 1;
+            bad_bus += bus_ok ? 0 : 1;
+        }
+        // Words a case does not list are zero, so clear everything this one touched.
+        k = 0;
+        while k < cpu.bus.log_count {
+            unsafe {
+                let addr: u32 = cpu.bus.log[k * 7 + 3];
+                cpu.bus.poke16(addr, 0u32);
+            }
+            k += 1;
+        }
+        let resume: i64 = r.at;
+        r.at = rams_at;
+        rams = i64(r.word());
+        while rams > 0 {
+            let addr: u32 = r.word();
+            r.half();
+            cpu.bus.poke16(addr, 0u32);
+            rams -= 1;
+        }
+        r.at = resume;
+        n += 1;
+    }
+    println!("{} cases, {} failed (registers {}, ram {}, cycles {}, bus {})",
+             total, failed, bad_registers, bad_ram, bad_cycles, bad_bus);
+    return failed == 0 && total > 0 ? 0 : 1;
+}

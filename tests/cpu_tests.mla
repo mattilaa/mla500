@@ -1,0 +1,211 @@
+/// \file cpu_tests.mla
+/// \brief CPU behaviour the single-instruction vectors do not cover: reset, interrupts,
+/// STOP, trace, double faults, illegal encodings and short programs.
+
+mod std::testing;
+mod amiga::bus;
+mod m68k::cpu;
+mod m68k::ea;
+mod m68k::decode;
+use std::testing::*;
+use amiga::bus::*;
+use m68k::cpu::*;
+use m68k::ea::*;
+use m68k::decode::*;
+
+fn same(expected: u32, actual: u32) -> void {
+    expect_eq_i64(i64(expected), i64(actual));
+}
+
+fn poke32(c: &mut Cpu, addr: u32, value: u32) -> void {
+    c.bus.poke16(addr, value >> 16);
+    c.bus.poke16(addr + 2u32, value);
+}
+
+/// @brief Flat machine: SSP 8000, program at 1000, exception vector n points to 2000 + 16n.
+fn machine(program: list<i32>) -> Cpu {
+    var c: Cpu = Cpu::new(Bus::flat_ram());
+    var v: u32 = 2u32;
+    while v < 64u32 {
+        poke32(&mut c, v * 4u32, 0x2000u32 + v * 16u32);
+        c.bus.poke16(0x2000u32 + v * 16u32, 0x4E71u32);
+        c.bus.poke16(0x2002u32 + v * 16u32, 0x4E71u32);
+        v += 1u32;
+    }
+    poke32(&mut c, 0u32, 0x8000u32);
+    poke32(&mut c, 4u32, 0x1000u32);
+    var at: u32 = 0x1000u32;
+    for word in program {
+        c.bus.poke16(at, u32(word));
+        at += 2u32;
+    }
+    c.reset();
+    return c;
+}
+
+fn next_pc(c: &Cpu) -> u32 {
+    return c.pc - 4u32;
+}
+
+#[test]
+fn test_reset_loads_stack_and_entry() -> void {
+    let c: Cpu = machine([0x4E71]);
+    same(0x8000u32, c.r[15]);
+    same(0x1000u32, next_pc(&c));
+    same(0x2700u32, c.sr);
+    same(0x4E71u32, c.ir);
+}
+
+#[test]
+fn test_sum_loop() -> void {
+    // moveq #0,d0; moveq #9,d1; loop: add.w d1,d0; dbf d1,loop; nop
+    var c: Cpu = machine([0x7000, 0x7209, 0xD041, 0x51C9, 0xFFFC, 0x4E71]);
+    var cycles: i64 = 0;
+    var steps: i32 = 0;
+    while next_pc(&c) != 0x100Au32 && steps < 100 {
+        cycles += c.step();
+        steps += 1;
+    }
+    same(45u32, c.r[0]);
+    same(0xFFFFu32, c.r[1]);
+    // 2 * MOVEQ 4, 10 * ADD 4, 9 * DBF taken 10, 1 * DBF expired 14
+    expect_eq_i64(152, cycles);
+}
+
+#[test]
+fn test_subroutine_call() -> void {
+    // bsr.s 1006; nop; nop; 1006: moveq #5,d3; rts
+    var c: Cpu = machine([0x6104, 0x4E71, 0x4E71, 0x7605, 0x4E75]);
+    c.step();
+    same(0x1006u32, next_pc(&c));
+    same(0x7FFCu32, c.r[15]);
+    c.step();
+    c.step();
+    same(0x1002u32, next_pc(&c));
+    same(0x8000u32, c.r[15]);
+    same(5u32, c.r[3]);
+}
+
+#[test]
+fn test_interrupt_respects_mask_and_returns() -> void {
+    // move #$2300,sr; nop; nop
+    var c: Cpu = machine([0x46FC, 0x2300, 0x4E71, 0x4E71]);
+    c.bus.poke16(0x2000u32 + 28u32 * 16u32, 0x4E73u32);
+    c.ipl = 4u32;
+    c.step();
+    same(0x1004u32, next_pc(&c));
+    expect_eq_i64(44, c.step());
+    same(0x2000u32 + 28u32 * 16u32, next_pc(&c));
+    same(0x2400u32, c.sr);
+    same(0x2300u32, c.bus.peek16(0x7FFAu32));
+    same(0x1004u32, c.bus.peek16(0x7FFEu32));
+    c.ipl = 0u32;
+    c.step();
+    same(0x1004u32, next_pc(&c));
+    same(0x2300u32, c.sr);
+    c.ipl = 3u32;
+    c.step();
+    same(0x1006u32, next_pc(&c));
+}
+
+#[test]
+fn test_level_seven_is_taken_once_per_edge() -> void {
+    var c: Cpu = machine([0x4E71, 0x4E71]);
+    c.ipl = 7u32;
+    c.step();
+    same(0x2000u32 + 31u32 * 16u32, next_pc(&c));
+    c.step();
+    same(0x2002u32 + 31u32 * 16u32, next_pc(&c));
+}
+
+#[test]
+fn test_stop_waits_for_an_interrupt() -> void {
+    // stop #$2000; nop
+    var c: Cpu = machine([0x4E72, 0x2000, 0x4E71]);
+    c.step();
+    expect_true(c.stopped);
+    expect_eq_i64(4, c.step());
+    expect_true(c.stopped);
+    c.ipl = 2u32;
+    c.step();
+    expect_false(c.stopped);
+    same(0x2000u32 + 26u32 * 16u32, next_pc(&c));
+    // The return address is the instruction after STOP.
+    same(0x1004u32, c.bus.peek16(0x7FFEu32));
+}
+
+#[test]
+fn test_trace_follows_each_instruction() -> void {
+    // move #$A700,sr; moveq #1,d0
+    var c: Cpu = machine([0x46FC, 0xA700, 0x7001, 0x4E71]);
+    c.step();
+    same(0x1004u32, next_pc(&c));
+    c.step();
+    same(1u32, c.r[0]);
+    same(0x2090u32, next_pc(&c));
+    same(0x2700u32, c.sr);
+    same(0xA700u32, c.bus.peek16(0x7FFAu32));
+    same(0x1006u32, c.bus.peek16(0x7FFEu32));
+}
+
+#[test]
+fn test_user_mode_swaps_stacks_and_blocks_privileged_code() -> void {
+    // lea $6000,a0; move a0,usp; move #0,sr; reset
+    var c: Cpu = machine([0x41F8, 0x6000, 0x4E60, 0x46FC, 0x0000, 0x4E70]);
+    c.step();
+    c.step();
+    c.step();
+    same(0x6000u32, c.r[15]);
+    c.step();
+    same(0x2080u32, next_pc(&c));
+    same(0x7FFAu32, c.r[15]);
+    same(0x6000u32, c.usp);
+    same(0x100Au32, c.bus.peek16(0x7FFEu32));
+}
+
+#[test]
+fn test_illegal_encodings_trap() -> void {
+    // ILLEGAL; MOVE.B A0,D0; MOVE.W D0,(d16,PC); CLR A0; LEA (A0)+,A0; ORI.B #,A0; MOVEQ with bit 8
+    for word in [0x4AFC, 0x1008, 0x35C0, 0x4248, 0x41D8, 0x0008, 0x7100] {
+        var c: Cpu = machine([word, 0x0000]);
+        c.step();
+        same(0x2040u32, next_pc(&c));
+        same(0x1000u32, c.bus.peek16(0x7FFEu32));
+    }
+}
+
+#[test]
+fn test_second_fault_halts() -> void {
+    // move.w $1001,d0 with an odd address error vector
+    var c: Cpu = machine([0x3038, 0x1001]);
+    poke32(&mut c, 12u32, 0x3001u32);
+    c.step();
+    expect_true(c.halted);
+    expect_eq_i64(4, c.step());
+    c.reset();
+    expect_false(c.halted);
+}
+
+#[test]
+fn test_boot_from_rom_and_clear_overlay() -> void {
+    var c: Cpu = Cpu::new(Bus::amiga(false));
+    // SSP 40000, PC F80010
+    let rom: list<i32> = [0x0004, 0x0000, 0x00F8, 0x0010, 0, 0, 0, 0,
+        0x13FC, 0x0003, 0x00BF, 0xE201,  // move.b #3,$BFE201
+        0x13FC, 0x0002, 0x00BF, 0xE001,  // move.b #2,$BFE001
+        0x31FC, 0x1234, 0x0000,          // move.w #$1234,$0.w
+        0x3038, 0x0000];                 // move.w $0.w,d0
+    var at: i64 = 0;
+    for word in rom {
+        c.bus.poke_rom(at, u32(word));
+        at += 2;
+    }
+    c.reset();
+    same(0xF80010u32, next_pc(&c));
+    c.step();
+    c.step();
+    expect_false(c.bus.overlay);
+    c.step();
+    c.step();
+    same(0x1234u32, c.r[0] & 0xFFFFu32);
+}

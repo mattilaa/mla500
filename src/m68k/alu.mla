@@ -1,0 +1,196 @@
+/// \file alu.mla
+/// \brief Pure 68000 arithmetic. Operands are zero-extended u32 values and sizes are
+/// 0 = byte, 1 = word, 2 = long, as encoded in most opcodes.
+/// Condition codes: C = 1, V = 2, Z = 4, N = 8, X = 16.
+
+pub struct Shifted {
+    var value: u32;
+    var ccr: u32;
+};
+
+/// Associated functions rather than free ones: mlang 0.4.8 wraps every free function in
+/// an exception frame (malloc and setjmp), which would dominate the cost of these helpers.
+pub struct Alu {
+    var unused: u8;
+};
+
+impl Alu {
+    pub fn size_mask(size: u32) -> u32 {
+        return size == 0u32 ? 0xFFu32 : (size == 1u32 ? 0xFFFFu32 : 0xFFFFFFFFu32);
+    }
+
+    pub fn size_msb(size: u32) -> u32 {
+        return size == 0u32 ? 0x80u32 : (size == 1u32 ? 0x8000u32 : 0x80000000u32);
+    }
+
+    pub fn size_bytes(size: u32) -> u32 {
+        return size == 0u32 ? 1u32 : (size == 1u32 ? 2u32 : 4u32);
+    }
+
+    pub fn sext8(value: u32) -> u32 {
+        return ((value & 0xFFu32) ^ 0x80u32) - 0x80u32;
+    }
+
+    pub fn sext16(value: u32) -> u32 {
+        return ((value & 0xFFFFu32) ^ 0x8000u32) - 0x8000u32;
+    }
+
+    /// @brief N and Z of a result.
+    pub fn flags_nz(result: u32, size: u32) -> u32 {
+        let r: u32 = result & Alu::size_mask(size);
+        return ((r & Alu::size_msb(size)) != 0u32 ? 8u32 : 0u32) | (r == 0u32 ? 4u32 : 0u32);
+    }
+
+    /// @brief N, Z, V and C (not X) of `r = d + s` (plus carry in, if any).
+    pub fn flags_add(s: u32, d: u32, r: u32, size: u32) -> u32 {
+        let m: u32 = Alu::size_msb(size);
+        let carry: u32 = ((s & d) | ((s | d) & ~r)) & m;
+        let over: u32 = (s ^ r) & (d ^ r) & m;
+        return Alu::flags_nz(r, size) | (carry != 0u32 ? 1u32 : 0u32) | (over != 0u32 ? 2u32 : 0u32);
+    }
+
+    /// @brief N, Z, V and C (not X) of `r = d - s` (minus borrow in, if any).
+    pub fn flags_sub(s: u32, d: u32, r: u32, size: u32) -> u32 {
+        let m: u32 = Alu::size_msb(size);
+        let borrow: u32 = ((s & ~d) | ((s | ~d) & r)) & m;
+        let over: u32 = (s ^ d) & (d ^ r) & m;
+        return Alu::flags_nz(r, size) | (borrow != 0u32 ? 1u32 : 0u32) | (over != 0u32 ? 2u32 : 0u32);
+    }
+
+    /// @brief Shift or rotate one bit at a time, as the hardware does. `kind` is 0 = AS,
+    /// 1 = LS, 2 = ROX, 3 = RO. `ccr` supplies the incoming X; all five flags are returned.
+    pub fn shift(kind: u32, left: bool, value: u32, count: u32, size: u32, ccr: u32) -> Shifted {
+        let mask: u32 = Alu::size_mask(size);
+        let msb: u32 = Alu::size_msb(size);
+        var v: u32 = value & mask;
+        var x: u32 = (ccr >> 4) & 1u32;
+        // With a zero count C is cleared, except for ROX, which copies X to C.
+        var c: u32 = kind == 2u32 ? x : 0u32;
+        var over: u32 = 0u32;
+        var k: u32 = 0u32;
+        while k < count {
+            let before: u32 = v;
+            if left {
+                let out: u32 = (v & msb) != 0u32 ? 1u32 : 0u32;
+                v = (v << 1) & mask;
+                if kind == 2u32 {
+                    v = v | x;
+                }
+                if kind == 3u32 {
+                    v = v | out;
+                }
+                c = out;
+            } else {
+                let out: u32 = v & 1u32;
+                v = v >> 1;
+                if kind == 0u32 {
+                    v = v | (before & msb);
+                }
+                if kind == 2u32 && x != 0u32 {
+                    v = v | msb;
+                }
+                if kind == 3u32 && out != 0u32 {
+                    v = v | msb;
+                }
+                c = out;
+            }
+            if kind != 3u32 {
+                x = c;
+            }
+            // ASL sets V if the sign changed at any point. ASR never changes it.
+            over = over | ((before ^ v) & msb);
+            k += 1u32;
+        }
+        var flags: u32 = Alu::flags_nz(v, size) | c | (x << 4);
+        if kind == 0u32 && over != 0u32 {
+            flags = flags | 2u32;
+        }
+        return Shifted { value: v, ccr: flags };
+    }
+
+    /// @brief ABCD: packed decimal `d + s + X`. N and V follow the real chip, though
+    /// Motorola documents them as undefined. Z is only ever cleared.
+    pub fn bcd_add(s: u32, d: u32, ccr: u32) -> Shifted {
+        let sum: u32 = s + d + ((ccr >> 4) & 1u32);
+        let half: u32 = ((s & d) | (~sum & s) | (~sum & d)) & 0x88u32;
+        let digit: u32 = (((sum + 0x66u32) ^ sum) & 0x110u32) >> 1;
+        let adjust: u32 = (half | digit) - ((half | digit) >> 2);
+        let r: u32 = sum + adjust;
+        let carry: u32 = ((half | (sum & ~r)) >> 7) & 1u32;
+        let over: u32 = ((~sum & r) >> 7) & 1u32;
+        return Alu::bcd_result(r, carry, over, ccr);
+    }
+
+    /// @brief SBCD (and NBCD with d = 0): packed decimal `d - s - X`.
+    pub fn bcd_sub(s: u32, d: u32, ccr: u32) -> Shifted {
+        let diff: u32 = d - s - ((ccr >> 4) & 1u32);
+        let half: u32 = ((~d & s) | (diff & ~d) | (diff & s)) & 0x88u32;
+        let r: u32 = diff - (half - (half >> 2));
+        let carry: u32 = ((half | (~diff & r)) >> 7) & 1u32;
+        let over: u32 = ((diff & ~r) >> 7) & 1u32;
+        return Alu::bcd_result(r, carry, over, ccr);
+    }
+
+    fn bcd_result(r: u32, carry: u32, over: u32, ccr: u32) -> Shifted {
+        let value: u32 = r & 0xFFu32;
+        let zero: u32 = value == 0u32 ? ccr & 4u32 : 0u32;
+        let flags: u32 = (carry * 17u32) | (over << 1) | zero | ((value >> 4) & 8u32);
+        return Shifted { value: value, ccr: flags };
+    }
+
+    /// @brief Internal cycles of MULU (`signed` false) or MULS for this source word.
+    pub fn mul_idle(source: u32, signed: bool) -> u32 {
+        // MULU adds a step per set bit, MULS per 0/1 change (with a zero appended).
+        var bits: u32 = source & 0xFFFFu32;
+        if signed {
+            bits = (bits ^ (bits << 1)) & 0xFFFFu32;
+        }
+        var steps: u32 = 17u32;
+        while bits != 0u32 {
+            steps += bits & 1u32;
+            bits = bits >> 1;
+        }
+        return steps * 2u32;
+    }
+
+    /// @brief DIVU cycles, including the final 4-cycle prefetch.
+    pub fn divu_cycles(dividend: u32, divisor: u32) -> u32 {
+        let high: u32 = divisor << 16;
+        var rest: u32 = dividend;
+        var steps: u32 = 38u32;
+        var k: i32 = 0;
+        while k < 15 {
+            let top: bool = (rest & 0x80000000u32) != 0u32;
+            rest = rest << 1;
+            if top {
+                rest = rest - high;
+            } else {
+                steps += 2u32;
+                if rest >= high {
+                    rest = rest - high;
+                    steps -= 1u32;
+                }
+            }
+            k += 1;
+        }
+        return steps * 2u32;
+    }
+
+    /// @brief DIVS cycles, including the final 4-cycle prefetch, when it does not overflow early.
+    pub fn divs_cycles(quotient: u32, dividend_negative: bool, divisor_negative: bool) -> u32 {
+        var steps: u32 = dividend_negative ? 62u32 : 61u32;
+        if !divisor_negative {
+            steps = dividend_negative ? steps + 1u32 : steps - 1u32;
+        }
+        var q: u32 = quotient;
+        var k: i32 = 0;
+        while k < 15 {
+            if (q & 0x8000u32) == 0u32 {
+                steps += 1u32;
+            }
+            q = q << 1;
+            k += 1;
+        }
+        return steps * 2u32;
+    }
+}

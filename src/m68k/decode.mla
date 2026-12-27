@@ -1,0 +1,1410 @@
+/// \file decode.mla
+/// \brief 68000 instruction decoding and execution.
+///
+/// Handlers perform bus cycles in hardware order: "np" in the usual timing tables is
+/// `prefetch` or `extension`, and "n" is two idle cycles.
+
+mod amiga::bus;
+mod m68k::alu;
+mod m68k::cpu;
+mod m68k::ea;
+use m68k::alu::*;
+use m68k::cpu::*;
+use m68k::ea::*;
+
+impl Cpu {
+    // Addressing-mode sets for `allowed` (see ea_bit).
+    fn ea_all() -> u32 { return 0xFFFu32; }
+    fn ea_data() -> u32 { return 0xFFDu32; }
+    fn ea_data_alterable() -> u32 { return 0x1FDu32; }
+    fn ea_memory_alterable() -> u32 { return 0x1FCu32; }
+    fn ea_control() -> u32 { return 0x7E4u32; }
+
+    /// @brief Run one instruction, or take a pending exception. Returns its cycles.
+    pub fn step(self: &mut Self) -> i64 {
+        let start: i64 = self.bus.cycles;
+        if self.halted {
+            self.idle(4u32);
+            return 4;
+        }
+        if self.poll_interrupt() {
+            return self.bus.cycles - start;
+        }
+        if self.stopped {
+            self.idle(4u32);
+            return 4;
+        }
+        let traced: bool = (self.sr & 0x8000u32) != 0u32;
+        self.execute();
+        if traced && !self.aborted && !self.halted {
+            self.trace_exception();
+        }
+        return self.bus.cycles - start;
+    }
+
+    /// @brief Execute the instruction in `ir` without looking at interrupts or trace.
+    pub fn execute(self: &mut Self) -> void {
+        self.opcode = self.ir;
+        self.fault_ir = self.ir;
+        self.fault_pc = self.pc - 2u32;
+        self.aborted = false;
+        switch self.opcode >> 12 {
+            case 0u32: { self.group_immediate(); }
+            case 1u32: { self.op_move(0u32); }
+            case 2u32: { self.op_move(2u32); }
+            case 3u32: { self.op_move(1u32); }
+            case 4u32: { self.group_misc(); }
+            case 5u32: { self.group_quick(); }
+            case 6u32: { self.op_branch(); }
+            case 7u32: { self.op_moveq(); }
+            case 8u32: { self.group_or_div(); }
+            case 9u32: { self.group_add_sub(false); }
+            case 10u32: { self.reject(10u32); }
+            case 11u32: { self.group_cmp_eor(); }
+            case 12u32: { self.group_and_mul(); }
+            case 13u32: { self.group_add_sub(true); }
+            case 14u32: { self.group_shift(); }
+            default: { self.reject(11u32); }
+        }
+        self.settle_fault();
+    }
+
+    fn mode(self: &Self) -> u32 { return (self.opcode >> 3) & 7u32; }
+    fn reg(self: &Self) -> u32 { return self.opcode & 7u32; }
+    fn reg9(self: &Self) -> u32 { return (self.opcode >> 9) & 7u32; }
+    fn size6(self: &Self) -> u32 { return (self.opcode >> 6) & 3u32; }
+
+    /// @brief True if the opcode's EA is in `modes`; otherwise takes the illegal trap.
+    fn allowed(self: &mut Self, modes: u32) -> bool {
+        if (Cpu::ea_bit(self.mode(), self.reg()) & modes) != 0u32 {
+            return true;
+        }
+        self.reject(4u32);
+        return false;
+    }
+
+    fn privileged(self: &mut Self) -> bool {
+        if self.supervisor() {
+            return true;
+        }
+        self.reject(8u32);
+        return false;
+    }
+
+    /// @brief Two-operand ALU step; sets flags. 0 OR, 1 AND, 2 SUB, 3 ADD, 5 EOR, 6 CMP
+    /// (the numbering of the immediate opcodes).
+    fn alu(self: &mut Self, op: u32, s: u32, d: u32, size: u32) -> u32 {
+        var r: u32 = d;
+        switch op {
+            case 0u32: { r = d | s; self.set_nzvc(Alu::flags_nz(r, size)); }
+            case 1u32: { r = d & s; self.set_nzvc(Alu::flags_nz(r, size)); }
+            case 2u32: { r = d - s; self.set_xnzvc(Alu::flags_sub(s, d, r, size)); }
+            case 3u32: { r = d + s; self.set_xnzvc(Alu::flags_add(s, d, r, size)); }
+            case 5u32: { r = d ^ s; self.set_nzvc(Alu::flags_nz(r, size)); }
+            default: { self.set_nzvc(Alu::flags_sub(s, d, d - s, size)); }
+        }
+        return r & Alu::size_mask(size);
+    }
+
+    /// @brief `Dn op <ea> -> Dn`.
+    fn alu_to_register(self: &mut Self, op: u32) -> void {
+        let size: u32 = self.size6();
+        if !self.allowed(size == 0u32 || op < 2u32 ? Cpu::ea_data() : Cpu::ea_all()) {
+            return;
+        }
+        let mode: u32 = self.mode();
+        let s: u32 = self.operand(mode, self.reg(), size);
+        self.prefetch();
+        if self.fault {
+            return;
+        }
+        let dn: u32 = self.reg9();
+        let r: u32 = self.alu(op, s, self.r[i64(dn)] & Alu::size_mask(size), size);
+        if size == 2u32 {
+            let direct: bool = mode < 2u32 || (mode == 7u32 && self.reg() == 4u32);
+            self.idle(direct && op != 6u32 ? 4u32 : 2u32);
+        }
+        if op != 6u32 {
+            self.set_d(dn, r, size);
+        }
+    }
+
+    /// @brief `<ea> op s -> <ea>` for memory operands.
+    fn alu_to_memory(self: &mut Self, op: u32, s: u32, size: u32) -> void {
+        let mode: u32 = self.mode();
+        let reg: u32 = self.reg();
+        let addr: u32 = self.ea_address(mode, reg, size);
+        let d: u32 = self.ea_read(mode, reg, addr, size);
+        if self.fault {
+            return;
+        }
+        let r: u32 = self.alu(op, s, d, size);
+        self.prefetch();
+        if op != 6u32 {
+            self.write_back(addr, r, size);
+        }
+    }
+
+    // ---- 0xxx: immediates, bit operations, MOVEP ----
+
+    fn group_immediate(self: &mut Self) -> void {
+        let mode: u32 = self.mode();
+        if (self.opcode & 0x100u32) != 0u32 {
+            if mode == 1u32 {
+                self.op_movep();
+            } else {
+                self.op_bit(true);
+            }
+            return;
+        }
+        let op: u32 = self.reg9();
+        if op == 4u32 {
+            self.op_bit(false);
+            return;
+        }
+        let size: u32 = self.size6();
+        if op == 7u32 || size == 3u32 {
+            self.reject(4u32);
+            return;
+        }
+        if (self.opcode & 0x3Fu32) == 0x3Cu32 && (op < 2u32 || op == 5u32) && size < 2u32 {
+            self.op_immediate_to_sr(op, size == 1u32);
+            return;
+        }
+        if !self.allowed(Cpu::ea_data_alterable()) {
+            return;
+        }
+        let s: u32 = self.immediate(size);
+        if mode == 0u32 {
+            self.prefetch();
+            let reg: u32 = self.reg();
+            let r: u32 = self.alu(op, s, self.r[i64(reg)] & Alu::size_mask(size), size);
+            if size == 2u32 {
+                self.idle(op == 6u32 ? 2u32 : 4u32);
+            }
+            if op != 6u32 {
+                self.set_d(reg, r, size);
+            }
+            return;
+        }
+        self.alu_to_memory(op, s, size);
+    }
+
+    fn op_immediate_to_sr(self: &mut Self, op: u32, whole: bool) -> void {
+        if whole && !self.privileged() {
+            return;
+        }
+        let s: u32 = self.extension();
+        let old: u32 = self.sr;
+        var next: u32 = old | s;
+        if op == 1u32 {
+            next = old & s;
+        }
+        if op == 5u32 {
+            next = old ^ s;
+        }
+        self.idle(8u32);
+        if whole {
+            self.set_sr(next);
+        } else {
+            self.set_ccr(next);
+        }
+        // The queue is refilled because the program space may have changed.
+        self.jump(self.pc - 2u32, 0u32);
+    }
+
+    fn op_bit(self: &mut Self, dynamic: bool) -> void {
+        let op: u32 = self.size6();
+        let mode: u32 = self.mode();
+        let reg: u32 = self.reg();
+        var modes: u32 = Cpu::ea_data_alterable();
+        if op == 0u32 {
+            modes = dynamic ? Cpu::ea_data() : 0x7FDu32;
+        }
+        if !self.allowed(modes) {
+            return;
+        }
+        var pos: u32 = 0u32;
+        if dynamic {
+            pos = self.r[i64(self.reg9())];
+        } else {
+            pos = self.extension();
+        }
+        if mode == 0u32 {
+            pos = pos & 31u32;
+            let old: u32 = self.r[i64(reg)];
+            self.test_bit(old, pos);
+            self.prefetch();
+            // Changing a bit in the upper word takes one more step; BCLR another.
+            var delay: u32 = op != 0u32 && pos > 15u32 ? 4u32 : 2u32;
+            if op == 2u32 {
+                delay += 2u32;
+            }
+            self.idle(delay);
+            self.r[i64(reg)] = self.change_bit(op, old, pos);
+            return;
+        }
+        pos = pos & 7u32;
+        if mode == 7u32 && reg == 4u32 {
+            let value: u32 = self.immediate(0u32);
+            self.test_bit(value, pos);
+            self.prefetch();
+            self.idle(2u32);
+            return;
+        }
+        let addr: u32 = self.ea_address(mode, reg, 0u32);
+        let old: u32 = self.ea_read(mode, reg, addr, 0u32);
+        self.test_bit(old, pos);
+        self.prefetch();
+        if op != 0u32 {
+            self.write_size(addr, self.change_bit(op, old, pos), 0u32);
+        }
+    }
+
+    fn test_bit(self: &mut Self, value: u32, pos: u32) -> void {
+        let zero: u32 = ((value >> pos) & 1u32) == 0u32 ? 4u32 : 0u32;
+        self.sr = (self.sr & 0xFFFBu32) | zero;
+    }
+
+    fn change_bit(self: &Self, op: u32, value: u32, pos: u32) -> u32 {
+        let one: u32 = 1u32 << pos;
+        switch op {
+            case 1u32: { return value ^ one; }
+            case 2u32: { return value & ~one; }
+            case 3u32: { return value | one; }
+            default: { return value; }
+        }
+    }
+
+    fn op_movep(self: &mut Self) -> void {
+        let op: u32 = self.size6();
+        let dn: u32 = self.reg9();
+        let base: u32 = self.r[i64(8u32 + self.reg())];
+        let addr: u32 = base + Alu::sext16(self.extension());
+        let long: bool = (op & 1u32) != 0u32;
+        let count: u32 = long ? 4u32 : 2u32;
+        let fc: u32 = self.data_fc();
+        var value: u32 = op < 2u32 ? 0u32 : self.r[i64(dn)];
+        var k: u32 = 0u32;
+        while k < count {
+            if op < 2u32 {
+                value = (value << 8) | self.bus.read8(addr + k * 2u32, fc);
+            } else {
+                self.bus.write8(addr + k * 2u32, value >> ((count - 1u32 - k) * 8u32), fc);
+            }
+            k += 1u32;
+        }
+        if op < 2u32 {
+            self.set_d(dn, value, long ? 2u32 : 1u32);
+        }
+        self.prefetch();
+    }
+
+    // ---- MOVE ----
+
+    fn op_move(self: &mut Self, size: u32) -> void {
+        let mode: u32 = self.mode();
+        let reg: u32 = self.reg();
+        let to_mode: u32 = self.size6() | ((self.opcode >> 6) & 4u32);
+        let to: u32 = self.reg9();
+        if !self.allowed(size == 0u32 ? Cpu::ea_data() : Cpu::ea_all()) {
+            return;
+        }
+        let to_modes: u32 = size == 0u32 ? Cpu::ea_data_alterable() : 0x1FFu32;
+        if (Cpu::ea_bit(to_mode, to) & to_modes) == 0u32 {
+            self.reject(4u32);
+            return;
+        }
+        let value: u32 = self.operand(mode, reg, size);
+        if self.fault {
+            return;
+        }
+        if to_mode == 1u32 {
+            self.r[i64(8u32 + to)] = size == 1u32 ? Alu::sext16(value) : value;
+            self.prefetch();
+            return;
+        }
+        let from_memory: bool = mode > 1u32 && !(mode == 7u32 && reg == 4u32);
+        let flags: u32 = Alu::flags_nz(value, size);
+        let an: i64 = i64(8u32 + to);
+        self.ea_fc = self.data_fc();
+        // Unlike a source, a destination fault reports the PC before its extension words.
+        let start: u32 = self.pc;
+        self.fault_pc = start;
+        // Condition codes visible in the frame if a long write faults: the chip sets
+        // them in stages, from the low word first. Only `size` 2 uses these.
+        let kept: u32 = self.sr & 15u32;
+        let low: u32 = Alu::flags_nz(value, 1u32);
+        let plain: u32 = from_memory ? low : kept;
+        let offset: u32 = from_memory ? flags : flags | (kept & 3u32);
+        switch to_mode {
+            case 0u32: {
+                self.set_nzvc(flags);
+                self.set_d(to, value, size);
+                self.prefetch();
+                return;
+            }
+            case 2u32: { self.move_write(self.r[an], value, size, flags, plain); }
+            case 3u32: {
+                self.move_write(self.r[an], value, size, flags, plain);
+                if !self.fault {
+                    self.r[an] += size == 0u32 && to == 7u32 ? 2u32 : Alu::size_bytes(size);
+                }
+            }
+            case 4u32: {
+                self.set_nzvc(flags);
+                self.prefetch();
+                if size == 2u32 {
+                    let addr: u32 = self.r[an] - 4u32;
+                    self.write_back(addr, value, size);
+                    if !self.fault {
+                        self.r[an] = addr;
+                    }
+                } else {
+                    self.fault_ir = self.ir;
+                    self.r[an] -= size == 0u32 && to == 7u32 ? 2u32 : Alu::size_bytes(size);
+                    self.write_size(self.r[an], value, size);
+                }
+                return;
+            }
+            case 5u32: {
+                let base: u32 = self.r[an];
+                let addr: u32 = base + Alu::sext16(self.extension());
+                self.move_write(addr, value, size, flags, offset);
+            }
+            case 6u32: {
+                self.idle(2u32);
+                let addr: u32 = self.indexed(self.r[an]);
+                self.extension();
+                self.move_write(addr, value, size, flags, offset);
+            }
+            default: {
+                if to == 0u32 {
+                    let addr: u32 = Alu::sext16(self.extension());
+                    self.move_write(addr, value, size, flags, flags);
+                } else {
+                    let high: u32 = self.extension() << 16;
+                    if from_memory {
+                        // The write happens before the last address word is replaced.
+                        self.move_write(high | self.irc, value, size, flags, low);
+                        self.extension();
+                    } else {
+                        self.fault_pc = start + 2u32;
+                        let addr: u32 = high | self.extension();
+                        self.move_write(addr, value, size, flags, flags);
+                    }
+                }
+            }
+        }
+        self.prefetch();
+    }
+
+    fn move_write(self: &mut Self, addr: u32, value: u32, size: u32, flags: u32,
+                  faulting: u32) -> void {
+        self.set_nzvc(size == 2u32 ? faulting : flags);
+        self.write_size(addr, value, size);
+        if size == 2u32 && !self.fault {
+            self.set_nzvc(flags);
+        }
+    }
+
+    fn op_moveq(self: &mut Self) -> void {
+        if (self.opcode & 0x100u32) != 0u32 {
+            self.reject(4u32);
+            return;
+        }
+        let value: u32 = Alu::sext8(self.opcode);
+        self.r[i64(self.reg9())] = value;
+        self.set_nzvc(Alu::flags_nz(value, 2u32));
+        self.prefetch();
+    }
+
+    // ---- 4xxx ----
+
+    fn group_misc(self: &mut Self) -> void {
+        let size: u32 = self.size6();
+        let mode: u32 = self.mode();
+        if (self.opcode & 0x100u32) != 0u32 {
+            if size == 3u32 {
+                self.op_lea();
+            } else if size == 2u32 {
+                self.op_chk();
+            } else {
+                self.reject(4u32);
+            }
+            return;
+        }
+        switch self.reg9() {
+            case 0u32: {
+                if size == 3u32 { self.op_move_from_sr(); } else { self.op_unary(0u32, size); }
+            }
+            case 1u32: {
+                if size == 3u32 { self.reject(4u32); } else { self.op_unary(1u32, size); }
+            }
+            case 2u32: {
+                if size == 3u32 { self.op_move_to_sr(false); } else { self.op_unary(2u32, size); }
+            }
+            case 3u32: {
+                if size == 3u32 { self.op_move_to_sr(true); } else { self.op_unary(3u32, size); }
+            }
+            case 4u32: {
+                if size == 0u32 {
+                    self.op_nbcd();
+                } else if size == 1u32 {
+                    if mode == 0u32 { self.op_swap(); } else { self.op_pea(); }
+                } else if mode == 0u32 {
+                    self.op_ext(size == 3u32);
+                } else {
+                    self.op_movem(size - 1u32, false);
+                }
+            }
+            case 5u32: {
+                if size == 3u32 { self.op_tas(); } else { self.op_tst(size); }
+            }
+            case 6u32: {
+                if size < 2u32 { self.reject(4u32); } else { self.op_movem(size - 1u32, true); }
+            }
+            default: {
+                if size == 2u32 {
+                    self.op_jsr();
+                } else if size == 3u32 {
+                    self.op_jmp();
+                } else if size == 1u32 {
+                    self.group_control();
+                } else {
+                    self.reject(4u32);
+                }
+            }
+        }
+    }
+
+    // NEGX 0, CLR 1, NEG 2, NOT 3
+    fn unary(self: &mut Self, op: u32, d: u32, size: u32) -> u32 {
+        var r: u32 = 0u32;
+        switch op {
+            case 0u32: { r = self.sub_extended(d, 0u32, size); }
+            case 1u32: { self.set_nzvc(4u32); }
+            case 2u32: { r = self.alu(2u32, d, 0u32, size); }
+            default: {
+                r = ~d & Alu::size_mask(size);
+                self.set_nzvc(Alu::flags_nz(r, size));
+            }
+        }
+        return r;
+    }
+
+    fn sub_extended(self: &mut Self, s: u32, d: u32, size: u32) -> u32 {
+        let r: u32 = (d - s - ((self.sr >> 4) & 1u32)) & Alu::size_mask(size);
+        self.set_extended(Alu::flags_sub(s, d, r, size));
+        return r;
+    }
+
+    // Multi-precision operations only ever clear Z.
+    fn set_extended(self: &mut Self, flags: u32) -> void {
+        let zero: u32 = flags & self.sr & 4u32;
+        self.set_xnzvc((flags & 0xBu32) | zero);
+    }
+
+    fn op_unary(self: &mut Self, op: u32, size: u32) -> void {
+        if !self.allowed(Cpu::ea_data_alterable()) {
+            return;
+        }
+        let mode: u32 = self.mode();
+        let reg: u32 = self.reg();
+        if mode == 0u32 {
+            self.prefetch();
+            let d: u32 = self.r[i64(reg)] & Alu::size_mask(size);
+            let r: u32 = self.unary(op, d, size);
+            if size == 2u32 {
+                self.idle(2u32);
+            }
+            self.set_d(reg, r, size);
+            return;
+        }
+        let addr: u32 = self.ea_address(mode, reg, size);
+        let d: u32 = self.ea_read(mode, reg, addr, size);
+        if self.fault {
+            return;
+        }
+        let r: u32 = self.unary(op, d, size);
+        self.prefetch();
+        self.write_back(addr, r, size);
+    }
+
+    fn op_move_from_sr(self: &mut Self) -> void {
+        if !self.allowed(Cpu::ea_data_alterable()) {
+            return;
+        }
+        let mode: u32 = self.mode();
+        let reg: u32 = self.reg();
+        if mode == 0u32 {
+            self.prefetch();
+            self.idle(2u32);
+            self.set_d(reg, self.sr, 1u32);
+            return;
+        }
+        // The 68000 reads the destination before writing it.
+        let addr: u32 = self.ea_address(mode, reg, 1u32);
+        self.ea_read(mode, reg, addr, 1u32);
+        self.prefetch();
+        self.write16(addr, self.sr);
+    }
+
+    fn op_move_to_sr(self: &mut Self, whole: bool) -> void {
+        if whole && !self.privileged() {
+            return;
+        }
+        if !self.allowed(Cpu::ea_data()) {
+            return;
+        }
+        let value: u32 = self.operand(self.mode(), self.reg(), 1u32);
+        if self.fault {
+            return;
+        }
+        self.idle(4u32);
+        if whole {
+            self.set_sr(value);
+        } else {
+            self.set_ccr(value);
+        }
+        self.jump(self.pc - 2u32, 0u32);
+    }
+
+    fn op_nbcd(self: &mut Self) -> void {
+        if !self.allowed(Cpu::ea_data_alterable()) {
+            return;
+        }
+        let mode: u32 = self.mode();
+        let reg: u32 = self.reg();
+        if mode == 0u32 {
+            let r: Shifted = Alu::bcd_sub(self.r[i64(reg)] & 255u32, 0u32, self.sr);
+            self.set_ccr(r.ccr);
+            self.prefetch();
+            self.idle(2u32);
+            self.set_d(reg, r.value, 0u32);
+            return;
+        }
+        let addr: u32 = self.ea_address(mode, reg, 0u32);
+        let d: u32 = self.ea_read(mode, reg, addr, 0u32);
+        let r: Shifted = Alu::bcd_sub(d, 0u32, self.sr);
+        self.set_ccr(r.ccr);
+        self.prefetch();
+        self.write_size(addr, r.value, 0u32);
+    }
+
+    fn op_swap(self: &mut Self) -> void {
+        let reg: i64 = i64(self.reg());
+        let d: u32 = self.r[reg];
+        let r: u32 = (d >> 16) | (d << 16);
+        self.r[reg] = r;
+        self.set_nzvc(Alu::flags_nz(r, 2u32));
+        self.prefetch();
+    }
+
+    fn op_ext(self: &mut Self, long: bool) -> void {
+        let reg: u32 = self.reg();
+        let d: u32 = self.r[i64(reg)];
+        let r: u32 = long ? Alu::sext16(d) : Alu::sext8(d);
+        let size: u32 = long ? 2u32 : 1u32;
+        self.set_d(reg, r, size);
+        self.set_nzvc(Alu::flags_nz(r, size));
+        self.prefetch();
+    }
+
+    fn op_tst(self: &mut Self, size: u32) -> void {
+        if !self.allowed(Cpu::ea_data_alterable()) {
+            return;
+        }
+        let d: u32 = self.operand(self.mode(), self.reg(), size);
+        if self.fault {
+            return;
+        }
+        self.set_nzvc(Alu::flags_nz(d, size));
+        self.prefetch();
+    }
+
+    fn op_tas(self: &mut Self) -> void {
+        if !self.allowed(Cpu::ea_data_alterable()) {
+            return;
+        }
+        let mode: u32 = self.mode();
+        let reg: u32 = self.reg();
+        if mode == 0u32 {
+            let d: u32 = self.r[i64(reg)] & 255u32;
+            self.set_nzvc(Alu::flags_nz(d, 0u32));
+            self.set_d(reg, d | 128u32, 0u32);
+            self.prefetch();
+            return;
+        }
+        let addr: u32 = self.ea_address(mode, reg, 0u32);
+        let d: u32 = self.ea_read(mode, reg, addr, 0u32);
+        self.set_nzvc(Alu::flags_nz(d, 0u32));
+        self.idle(2u32);
+        self.write_size(addr, d | 128u32, 0u32);
+        self.prefetch();
+    }
+
+    /// @brief Address of a control-mode operand for LEA and PEA, with their timing.
+    fn control_address(self: &mut Self) -> u32 {
+        let mode: u32 = self.mode();
+        let addr: u32 = self.ea_address(mode, self.reg(), 2u32);
+        if mode == 6u32 || (mode == 7u32 && self.reg() == 3u32) {
+            self.idle(2u32);
+        }
+        return addr;
+    }
+
+    fn op_lea(self: &mut Self) -> void {
+        if !self.allowed(Cpu::ea_control()) {
+            return;
+        }
+        let addr: u32 = self.control_address();
+        self.r[i64(8u32 + self.reg9())] = addr;
+        self.prefetch();
+    }
+
+    fn op_pea(self: &mut Self) -> void {
+        if !self.allowed(Cpu::ea_control()) {
+            return;
+        }
+        let addr: u32 = self.control_address();
+        let absolute: bool = self.mode() == 7u32 && self.reg() < 2u32;
+        if absolute {
+            self.push32(addr);
+            self.prefetch();
+        } else {
+            self.prefetch();
+            self.push32(addr);
+        }
+    }
+
+    /// @brief Jump target; the last extension word is not replaced in the queue.
+    /// `fault_pc` is left at the return address.
+    fn jump_target(self: &mut Self) -> u32 {
+        let mode: u32 = self.mode();
+        let reg: u32 = self.reg();
+        let base: u32 = self.pc - 2u32;
+        if mode == 2u32 {
+            self.fault_pc = base;
+            return self.r[i64(8u32 + reg)];
+        }
+        self.fault_pc = self.pc;
+        if mode == 5u32 {
+            self.idle(2u32);
+            return self.r[i64(8u32 + reg)] + Alu::sext16(self.irc);
+        }
+        if mode == 6u32 {
+            self.idle(6u32);
+            return self.indexed(self.r[i64(8u32 + reg)]);
+        }
+        if reg == 1u32 {
+            let high: u32 = self.extension() << 16;
+            self.fault_pc = self.pc;
+            return high | self.irc;
+        }
+        if reg == 3u32 {
+            self.idle(6u32);
+            return self.indexed(base);
+        }
+        self.idle(2u32);
+        return reg == 0u32 ? Alu::sext16(self.irc) : base + Alu::sext16(self.irc);
+    }
+
+    fn op_jmp(self: &mut Self) -> void {
+        if !self.allowed(Cpu::ea_control()) {
+            return;
+        }
+        let before: u32 = self.pc - 2u32;
+        let target: u32 = self.jump_target();
+        self.fault_pc = before;
+        self.jump(target, 0u32);
+    }
+
+    fn op_jsr(self: &mut Self) -> void {
+        if !self.allowed(Cpu::ea_control()) {
+            return;
+        }
+        let target: u32 = self.jump_target();
+        self.call(target, self.fault_pc);
+    }
+
+    /// @brief Fetch the first target word, push the return address, then fetch the second.
+    fn call(self: &mut Self, target: u32, back: u32) -> void {
+        let fc: u32 = self.program_fc();
+        let first: u32 = self.read16(target, fc);
+        if self.fault {
+            return;
+        }
+        self.push32(back);
+        if self.fault {
+            return;
+        }
+        self.ir = first;
+        self.irc = self.read16(target + 2u32, fc);
+        self.pc = target + 4u32;
+    }
+
+    fn op_chk(self: &mut Self) -> void {
+        if !self.allowed(Cpu::ea_data()) {
+            return;
+        }
+        let bound: u32 = Alu::sext16(self.operand(self.mode(), self.reg(), 1u32));
+        if self.fault {
+            return;
+        }
+        let value: u32 = Alu::sext16(self.r[i64(self.reg9())]);
+        let above: bool = i32(value) > i32(bound);
+        let negative: bool = i32(value) < 0;
+        self.set_nzvc((value & 0xFFFFu32) == 0u32 ? 4u32 : 0u32);
+        self.idle(4u32);
+        if above || negative {
+            self.set_nzvc(negative ? 8u32 : 0u32);
+            // The trap is found two cycles sooner if the comparison is above or overflows.
+            let compared: u32 = Alu::flags_sub(bound, value, value - bound, 1u32);
+            self.idle(above || (compared & 2u32) != 0u32 ? 0u32 : 2u32);
+            self.exception(6u32, self.pc - 2u32, 4u32);
+            return;
+        }
+        self.idle(2u32);
+        self.prefetch();
+    }
+
+    fn op_movem(self: &mut Self, size: u32, to_registers: bool) -> void {
+        let mode: u32 = self.mode();
+        let reg: u32 = self.reg();
+        if !self.allowed(to_registers ? 0x7ECu32 : 0x1F4u32) {
+            return;
+        }
+        var list_bits: u32 = self.extension();
+        let step: u32 = Alu::size_bytes(size);
+        let an: i64 = i64(8u32 + reg);
+        if mode == 4u32 {
+            self.fault_pc = self.pc;
+            var addr: u32 = self.r[an];
+            var k: u32 = 0u32;
+            while k < 16u32 && !self.fault {
+                if ((list_bits >> k) & 1u32) != 0u32 {
+                    addr -= step;
+                    self.write_back(addr, self.r[i64(15u32 - k)], size);
+                }
+                k += 1u32;
+            }
+            if !self.fault {
+                self.r[an] = addr;
+            }
+            self.prefetch();
+            return;
+        }
+        var addr: u32 = self.ea_address(mode, reg, size);
+        self.fault_pc = self.pc;
+        let fc: u32 = self.ea_fc;
+        var k: u32 = 0u32;
+        while k < 16u32 && !self.fault {
+            if ((list_bits >> k) & 1u32) != 0u32 {
+                if to_registers {
+                    let value: u32 = self.read_size(addr, size, fc);
+                    if !self.fault {
+                        self.r[i64(k)] = size == 1u32 ? Alu::sext16(value) : value;
+                    }
+                } else {
+                    self.write_size(addr, self.r[i64(k)], size);
+                }
+                addr += step;
+            }
+            k += 1u32;
+        }
+        if to_registers {
+            // One extra word is always read and discarded.
+            self.read16(addr, fc);
+            if mode == 3u32 && !self.fault {
+                self.r[an] = addr;
+            }
+        }
+        self.prefetch();
+    }
+
+    // 4E40-4E7F
+    fn group_control(self: &mut Self) -> void {
+        let reg: u32 = self.reg();
+        switch self.mode() {
+            case 0u32: { self.op_trap(); }
+            case 1u32: { self.op_trap(); }
+            case 2u32: { self.op_link(); }
+            case 3u32: { self.op_unlk(); }
+            case 4u32: {
+                if self.privileged() {
+                    self.usp = self.r[i64(8u32 + reg)];
+                    self.prefetch();
+                }
+            }
+            case 5u32: {
+                if self.privileged() {
+                    self.r[i64(8u32 + reg)] = self.usp;
+                    self.prefetch();
+                }
+            }
+            case 6u32: {
+                switch reg {
+                    case 0u32: { self.op_reset(); }
+                    case 1u32: { self.prefetch(); }
+                    case 2u32: { self.op_stop(); }
+                    case 3u32: { self.op_return(1u32); }
+                    case 5u32: { self.op_return(0u32); }
+                    case 6u32: { self.op_trapv(); }
+                    case 7u32: { self.op_return(2u32); }
+                    default: { self.reject(4u32); }
+                }
+            }
+            default: { self.reject(4u32); }
+        }
+    }
+
+    fn op_trap(self: &mut Self) -> void {
+        self.exception(32u32 + (self.opcode & 15u32), self.pc - 2u32, 4u32);
+    }
+
+    fn op_trapv(self: &mut Self) -> void {
+        if (self.sr & 2u32) == 0u32 {
+            self.prefetch();
+            return;
+        }
+        // A taken TRAPV already prefetches with the supervisor function code, while the
+        // frame still holds the old SR.
+        let old: u32 = self.sr;
+        self.set_sr(old | 0x2000u32);
+        self.prefetch();
+        self.set_sr(old);
+        self.exception(7u32, self.pc - 4u32, 0u32);
+    }
+
+    fn op_link(self: &mut Self) -> void {
+        let an: i64 = i64(8u32 + self.reg());
+        let old: u32 = self.r[an];
+        self.fault_pc = self.pc;
+        let offset: u32 = Alu::sext16(self.extension());
+        let sp: u32 = self.r[15] - 4u32;
+        self.write_size(sp, old, 2u32);
+        if self.fault {
+            return;
+        }
+        self.r[an] = sp;
+        self.r[15] = sp + offset;
+        self.prefetch();
+    }
+
+    fn op_unlk(self: &mut Self) -> void {
+        let an: i64 = i64(8u32 + self.reg());
+        let frame: u32 = self.r[an];
+        self.fault_pc = self.pc;
+        let fc: u32 = self.data_fc();
+        let value: u32 = self.read_size(frame, 2u32, fc);
+        if self.fault {
+            return;
+        }
+        self.r[15] = frame + 4u32;
+        self.r[an] = value;
+        self.prefetch();
+    }
+
+    fn op_reset(self: &mut Self) -> void {
+        if !self.privileged() {
+            return;
+        }
+        self.idle(128u32);
+        self.bus.reset_devices();
+        self.prefetch();
+    }
+
+    fn op_stop(self: &mut Self) -> void {
+        if !self.privileged() {
+            return;
+        }
+        self.idle(4u32);
+        self.set_sr(self.irc);
+        self.stopped = true;
+    }
+
+    // RTS 0, RTE 1, RTR 2
+    fn op_return(self: &mut Self, kind: u32) -> void {
+        if kind == 1u32 && !self.privileged() {
+            return;
+        }
+        let sp: u32 = self.r[15];
+        let fc: u32 = self.data_fc();
+        if kind == 0u32 {
+            let target: u32 = self.read_size(sp, 2u32, fc);
+            if self.fault {
+                return;
+            }
+            self.r[15] = sp + 4u32;
+            self.jump(target, 0u32);
+            return;
+        }
+        let status: u32 = self.read16(sp, fc);
+        let target: u32 = self.read_size(sp + 2u32, 2u32, fc);
+        if self.fault {
+            return;
+        }
+        self.r[15] = sp + 6u32;
+        if kind == 1u32 {
+            self.set_sr(status);
+        } else {
+            self.set_ccr(status);
+        }
+        self.jump(target, 0u32);
+    }
+
+    // ---- 5xxx, 6xxx ----
+
+    fn group_quick(self: &mut Self) -> void {
+        let size: u32 = self.size6();
+        let mode: u32 = self.mode();
+        let reg: u32 = self.reg();
+        if size == 3u32 {
+            if mode == 1u32 { self.op_dbcc(); } else { self.op_scc(); }
+            return;
+        }
+        if !self.allowed(size == 0u32 ? Cpu::ea_data_alterable() : 0x1FFu32) {
+            return;
+        }
+        var s: u32 = self.reg9();
+        if s == 0u32 {
+            s = 8u32;
+        }
+        let op: u32 = (self.opcode & 0x100u32) != 0u32 ? 2u32 : 3u32;
+        if mode == 1u32 {
+            // Address registers are always changed as longs, without flags.
+            let an: i64 = i64(8u32 + reg);
+            self.prefetch();
+            self.idle(4u32);
+            self.r[an] = op == 3u32 ? self.r[an] + s : self.r[an] - s;
+            return;
+        }
+        if mode == 0u32 {
+            self.prefetch();
+            let r: u32 = self.alu(op, s, self.r[i64(reg)] & Alu::size_mask(size), size);
+            if size == 2u32 {
+                self.idle(4u32);
+            }
+            self.set_d(reg, r, size);
+            return;
+        }
+        self.alu_to_memory(op, s, size);
+    }
+
+    fn op_scc(self: &mut Self) -> void {
+        if !self.allowed(Cpu::ea_data_alterable()) {
+            return;
+        }
+        let mode: u32 = self.mode();
+        let reg: u32 = self.reg();
+        let met: bool = self.condition((self.opcode >> 8) & 15u32);
+        let value: u32 = met ? 255u32 : 0u32;
+        if mode == 0u32 {
+            self.prefetch();
+            if met {
+                self.idle(2u32);
+            }
+            self.set_d(reg, value, 0u32);
+            return;
+        }
+        let addr: u32 = self.ea_address(mode, reg, 0u32);
+        self.ea_read(mode, reg, addr, 0u32);
+        self.prefetch();
+        self.write_size(addr, value, 0u32);
+    }
+
+    fn op_dbcc(self: &mut Self) -> void {
+        let reg: u32 = self.reg();
+        let target: u32 = self.pc - 2u32 + Alu::sext16(self.irc);
+        if self.condition((self.opcode >> 8) & 15u32) {
+            self.idle(4u32);
+            self.extension();
+            self.prefetch();
+            return;
+        }
+        self.idle(2u32);
+        let count: u32 = (self.r[i64(reg)] - 1u32) & 0xFFFFu32;
+        self.fault_pc = self.pc;
+        if count == 0xFFFFu32 {
+            // The branch target is fetched before the counter is found to have expired.
+            let fc: u32 = self.program_fc();
+            self.read16(target, fc);
+            if self.fault {
+                return;
+            }
+            self.set_d(reg, count, 1u32);
+            self.extension();
+            self.prefetch();
+            return;
+        }
+        self.jump(target, 0u32);
+        if !self.fault {
+            self.set_d(reg, count, 1u32);
+        }
+    }
+
+    fn op_branch(self: &mut Self) -> void {
+        let code: u32 = (self.opcode >> 8) & 15u32;
+        let short: u32 = self.opcode & 255u32;
+        let base: u32 = self.pc - 2u32;
+        let word: bool = short == 0u32;
+        let target: u32 = base + (word ? Alu::sext16(self.irc) : Alu::sext8(short));
+        if code == 1u32 {
+            self.idle(2u32);
+            self.fault_pc = target;
+            self.push32(word ? base + 2u32 : base);
+            self.jump(target, 0u32);
+            return;
+        }
+        if self.condition(code) {
+            self.idle(2u32);
+            self.jump(target, 0u32);
+            return;
+        }
+        self.idle(4u32);
+        if word {
+            self.extension();
+        }
+        self.prefetch();
+    }
+
+    // ---- 8xxx-Dxxx ----
+
+    fn group_or_div(self: &mut Self) -> void {
+        let size: u32 = self.size6();
+        if size == 3u32 {
+            self.op_divide((self.opcode & 0x100u32) != 0u32);
+            return;
+        }
+        if (self.opcode & 0x100u32) == 0u32 {
+            self.alu_to_register(0u32);
+            return;
+        }
+        if self.mode() < 2u32 {
+            if size == 0u32 { self.op_bcd(false); } else { self.reject(4u32); }
+            return;
+        }
+        self.register_to_memory(0u32);
+    }
+
+    fn register_to_memory(self: &mut Self, op: u32) -> void {
+        if self.allowed(Cpu::ea_memory_alterable()) {
+            let size: u32 = self.size6();
+            self.alu_to_memory(op, self.r[i64(self.reg9())] & Alu::size_mask(size), size);
+        }
+    }
+
+    fn group_and_mul(self: &mut Self) -> void {
+        let size: u32 = self.size6();
+        let mode: u32 = self.mode();
+        if size == 3u32 {
+            self.op_multiply((self.opcode & 0x100u32) != 0u32);
+            return;
+        }
+        if (self.opcode & 0x100u32) == 0u32 {
+            self.alu_to_register(1u32);
+            return;
+        }
+        if mode < 2u32 {
+            if size == 0u32 {
+                self.op_bcd(true);
+            } else if size == 1u32 {
+                self.op_exg(mode * 8u32, mode * 8u32);
+            } else if mode == 1u32 {
+                self.op_exg(0u32, 8u32);
+            } else {
+                self.reject(4u32);
+            }
+            return;
+        }
+        self.register_to_memory(1u32);
+    }
+
+    fn op_exg(self: &mut Self, first_bank: u32, second_bank: u32) -> void {
+        let x: i64 = i64(first_bank + self.reg9());
+        let y: i64 = i64(second_bank + self.reg());
+        self.prefetch();
+        self.idle(2u32);
+        let held: u32 = self.r[x];
+        self.r[x] = self.r[y];
+        self.r[y] = held;
+    }
+
+    fn group_add_sub(self: &mut Self, adding: bool) -> void {
+        let size: u32 = self.size6();
+        let mode: u32 = self.mode();
+        let op: u32 = adding ? 3u32 : 2u32;
+        if size == 3u32 {
+            self.op_address_alu(op, (self.opcode & 0x100u32) != 0u32 ? 2u32 : 1u32);
+        } else if (self.opcode & 0x100u32) == 0u32 {
+            self.alu_to_register(op);
+        } else if mode < 2u32 {
+            self.op_extended(adding, size);
+        } else {
+            self.register_to_memory(op);
+        }
+    }
+
+    // ADDA, SUBA, CMPA
+    fn op_address_alu(self: &mut Self, op: u32, size: u32) -> void {
+        if !self.allowed(Cpu::ea_all()) {
+            return;
+        }
+        let mode: u32 = self.mode();
+        var s: u32 = self.operand(mode, self.reg(), size);
+        if size == 1u32 {
+            s = Alu::sext16(s);
+        }
+        self.prefetch();
+        if self.fault {
+            return;
+        }
+        let an: i64 = i64(8u32 + self.reg9());
+        let d: u32 = self.r[an];
+        if op == 6u32 {
+            self.idle(2u32);
+            self.set_nzvc(Alu::flags_sub(s, d, d - s, 2u32));
+            return;
+        }
+        let direct: bool = mode < 2u32 || (mode == 7u32 && self.reg() == 4u32);
+        self.idle(size == 1u32 || direct ? 4u32 : 2u32);
+        self.r[an] = op == 3u32 ? d + s : d - s;
+    }
+
+    fn add_extended(self: &mut Self, s: u32, d: u32, size: u32) -> u32 {
+        let r: u32 = (d + s + ((self.sr >> 4) & 1u32)) & Alu::size_mask(size);
+        self.set_extended(Alu::flags_add(s, d, r, size));
+        return r;
+    }
+
+    /// @brief Read a predecremented operand; longs read the low word first.
+    fn read_predecrement(self: &mut Self, reg: u32, size: u32) -> u32 {
+        let an: i64 = i64(8u32 + reg);
+        let fc: u32 = self.data_fc();
+        self.fault_pc = self.pc;
+        if size == 2u32 {
+            // The register only changes once the first word has been read.
+            let addr: u32 = self.r[an] - 4u32;
+            let low: u32 = self.read16(addr + 2u32, fc);
+            if self.fault {
+                return 0u32;
+            }
+            self.r[an] = addr;
+            return low | (self.read16(addr, fc) << 16);
+        }
+        self.r[an] -= size == 0u32 && reg == 7u32 ? 2u32 : Alu::size_bytes(size);
+        return self.read_size(self.r[an], size, fc);
+    }
+
+    // ADDX, SUBX
+    fn op_extended(self: &mut Self, adding: bool, size: u32) -> void {
+        let x: u32 = self.reg9();
+        let y: u32 = self.reg();
+        if self.mode() == 0u32 {
+            let s: u32 = self.r[i64(y)] & Alu::size_mask(size);
+            let d: u32 = self.r[i64(x)] & Alu::size_mask(size);
+            self.prefetch();
+            if size == 2u32 {
+                self.idle(4u32);
+            }
+            self.set_d(x, adding ? self.add_extended(s, d, size) : self.sub_extended(s, d, size), size);
+            return;
+        }
+        self.idle(2u32);
+        let s: u32 = self.read_predecrement(y, size);
+        if self.fault {
+            return;
+        }
+        let d: u32 = self.read_predecrement(x, size);
+        if self.fault {
+            return;
+        }
+        let r: u32 = adding ? self.add_extended(s, d, size) : self.sub_extended(s, d, size);
+        let addr: u32 = self.r[i64(8u32 + x)];
+        if size == 2u32 {
+            self.write16(addr + 2u32, r);
+            self.prefetch();
+            self.write16(addr, r >> 16);
+            return;
+        }
+        self.prefetch();
+        self.write_size(addr, r, size);
+    }
+
+    // ABCD, SBCD
+    fn op_bcd(self: &mut Self, adding: bool) -> void {
+        let x: u32 = self.reg9();
+        let y: u32 = self.reg();
+        let in_memory: bool = self.mode() == 1u32;
+        var s: u32 = self.r[i64(y)] & 255u32;
+        var d: u32 = self.r[i64(x)] & 255u32;
+        if in_memory {
+            self.idle(2u32);
+            s = self.read_predecrement(y, 0u32);
+            d = self.read_predecrement(x, 0u32);
+        }
+        let r: Shifted = adding ? Alu::bcd_add(s, d, self.sr) : Alu::bcd_sub(s, d, self.sr);
+        self.set_ccr(r.ccr);
+        self.prefetch();
+        if in_memory {
+            self.write_size(self.r[i64(8u32 + x)], r.value, 0u32);
+            return;
+        }
+        self.idle(2u32);
+        self.set_d(x, r.value, 0u32);
+    }
+
+    fn group_cmp_eor(self: &mut Self) -> void {
+        let size: u32 = self.size6();
+        if size == 3u32 {
+            self.op_address_alu(6u32, (self.opcode & 0x100u32) != 0u32 ? 2u32 : 1u32);
+            return;
+        }
+        if (self.opcode & 0x100u32) == 0u32 {
+            self.alu_to_register(6u32);
+            return;
+        }
+        let mode: u32 = self.mode();
+        if mode == 1u32 {
+            self.op_cmpm(size);
+            return;
+        }
+        if mode == 0u32 {
+            let reg: u32 = self.reg();
+            let s: u32 = self.r[i64(self.reg9())] & Alu::size_mask(size);
+            self.prefetch();
+            let r: u32 = self.alu(5u32, s, self.r[i64(reg)] & Alu::size_mask(size), size);
+            if size == 2u32 {
+                self.idle(4u32);
+            }
+            self.set_d(reg, r, size);
+            return;
+        }
+        self.register_to_memory(5u32);
+    }
+
+    fn op_cmpm(self: &mut Self, size: u32) -> void {
+        let x: u32 = self.reg9();
+        let y: u32 = self.reg();
+        self.ea_fc = self.data_fc();
+        self.fault_pc = self.pc;
+        let fc: u32 = self.ea_fc;
+        let source: u32 = self.r[i64(8u32 + y)];
+        let s: u32 = self.ea_read(3u32, y, source, size);
+        if self.fault {
+            // Either size has stepped the source by one word when its read faults.
+            self.r[i64(8u32 + y)] = source + 2u32;
+            return;
+        }
+        // The destination register is still unchanged if its read faults.
+        let d: u32 = self.read_size(self.r[i64(8u32 + x)], size, fc);
+        if self.fault {
+            return;
+        }
+        self.r[i64(8u32 + x)] += size == 0u32 && x == 7u32 ? 2u32 : Alu::size_bytes(size);
+        self.alu(6u32, s, d, size);
+        self.prefetch();
+    }
+
+    fn op_multiply(self: &mut Self, signed: bool) -> void {
+        if !self.allowed(Cpu::ea_data()) {
+            return;
+        }
+        let s: u32 = self.operand(self.mode(), self.reg(), 1u32);
+        self.prefetch();
+        if self.fault {
+            return;
+        }
+        let dn: i64 = i64(self.reg9());
+        let d: u32 = self.r[dn] & 0xFFFFu32;
+        self.idle(Alu::mul_idle(s, signed));
+        let r: u32 = signed ? Alu::sext16(s) * Alu::sext16(d) : s * d;
+        self.r[dn] = r;
+        self.set_nzvc(Alu::flags_nz(r, 2u32));
+    }
+
+    fn op_divide(self: &mut Self, signed: bool) -> void {
+        if !self.allowed(Cpu::ea_data()) {
+            return;
+        }
+        let s: u32 = self.operand(self.mode(), self.reg(), 1u32);
+        if self.fault {
+            return;
+        }
+        let dn: i64 = i64(self.reg9());
+        let d: u32 = self.r[dn];
+        if s == 0u32 {
+            self.set_nzvc(0u32);
+            self.idle(4u32);
+            self.exception(5u32, self.pc - 2u32, 4u32);
+            return;
+        }
+        let d_negative: bool = signed && (d & 0x80000000u32) != 0u32;
+        let s_negative: bool = signed && (s & 0x8000u32) != 0u32;
+        let dividend: u32 = d_negative ? 0u32 - d : d;
+        let divisor: u32 = s_negative ? 0x10000u32 - s : s;
+        if (dividend >> 16) >= divisor {
+            self.set_nzvc(10u32);
+            self.idle(signed ? (d_negative ? 14u32 : 12u32) : 6u32);
+            self.prefetch();
+            return;
+        }
+        let quotient: u32 = dividend / divisor;
+        let remainder: u32 = dividend % divisor;
+        let q: u32 = d_negative != s_negative ? 0u32 - quotient : quotient;
+        let m: u32 = d_negative ? 0u32 - remainder : remainder;
+        if signed {
+            self.idle(Alu::divs_cycles(quotient, d_negative, s_negative) - 4u32);
+        } else {
+            self.idle(Alu::divu_cycles(d, s) - 4u32);
+        }
+        if signed && Alu::sext16(q) != q {
+            self.set_nzvc(10u32);
+            self.prefetch();
+            return;
+        }
+        self.r[dn] = (m << 16) | (q & 0xFFFFu32);
+        self.set_nzvc(Alu::flags_nz(q, 1u32));
+        self.prefetch();
+    }
+
+    // ---- Exxx ----
+
+    fn group_shift(self: &mut Self) -> void {
+        let left: bool = (self.opcode & 0x100u32) != 0u32;
+        let size: u32 = self.size6();
+        let mode: u32 = self.mode();
+        let reg: u32 = self.reg();
+        if size == 3u32 {
+            if (self.opcode & 0x800u32) != 0u32 {
+                self.reject(4u32);
+                return;
+            }
+            if !self.allowed(Cpu::ea_memory_alterable()) {
+                return;
+            }
+            let addr: u32 = self.ea_address(mode, reg, 1u32);
+            let d: u32 = self.ea_read(mode, reg, addr, 1u32);
+            if self.fault {
+                return;
+            }
+            let r: Shifted = Alu::shift((self.opcode >> 9) & 3u32, left, d, 1u32, 1u32, self.sr);
+            self.set_ccr(r.ccr);
+            self.prefetch();
+            self.write16(addr, r.value);
+            return;
+        }
+        var count: u32 = self.reg9();
+        if (self.opcode & 0x20u32) != 0u32 {
+            count = self.r[i64(count)] & 63u32;
+        } else if count == 0u32 {
+            count = 8u32;
+        }
+        let r: Shifted = Alu::shift((self.opcode >> 3) & 3u32, left, self.r[i64(reg)], count, size, self.sr);
+        self.set_ccr(r.ccr);
+        self.prefetch();
+        self.idle((size == 2u32 ? 4u32 : 2u32) + count * 2u32);
+        self.set_d(reg, r.value, size);
+    }
+}

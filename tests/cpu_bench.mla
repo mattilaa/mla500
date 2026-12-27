@@ -1,0 +1,38 @@
+/// \file cpu_bench.mla
+/// \brief Emulated 68000 speed on a small loop, compared with the A500's 7.09 MHz.
+
+mod amiga::sys;
+mod amiga::bus;
+mod m68k::cpu;
+mod m68k::ea;
+mod m68k::decode;
+use amiga::sys::*;
+use amiga::bus::*;
+use m68k::cpu::*;
+use m68k::ea::*;
+use m68k::decode::*;
+
+fn main() -> i32 {
+    var c: Cpu = Cpu::new(Bus::flat_ram());
+    // lea $4000,a0; loop: move.w (a0),d0; add.w d1,d0; lsl.w #2,d0; move.w d0,(a0); addq #1,d1; bra loop
+    let program: list<i32> = [0x41F8, 0x4000, 0x3010, 0xD041, 0xE548, 0x3080, 0x5241, 0x60F4];
+    c.bus.poke16(2u32, 0x8000u32);
+    c.bus.poke16(6u32, 0x1000u32);
+    var at: u32 = 0x1000u32;
+    for word in program {
+        c.bus.poke16(at, u32(word));
+        at += 2u32;
+    }
+    c.reset();
+    let start: i64 = monotonic_ns();
+    let first: i64 = c.bus.cycles;
+    var n: i64 = 0;
+    while n < 50000000 {
+        c.step();
+        n += 1;
+    }
+    let seconds: f64 = f64(monotonic_ns() - start) / 1.0e9;
+    let mhz: f64 = f64(c.bus.cycles - first) / seconds / 1.0e6;
+    println!("{:.1f} MHz emulated, {:.0f}x an A500 (d0={})", mhz, mhz / 7.09379, hex(c.r[0], 8));
+    return 0;
+}

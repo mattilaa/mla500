@@ -1,0 +1,77 @@
+/// \file main.mla
+/// \brief mla500 command line. There is no display yet: this loads a Kickstart ROM,
+/// resets the machine and can trace the first instructions.
+
+mod std::argparser;
+mod std::strbuf;
+mod amiga::sys;
+mod amiga::bus;
+mod m68k::cpu;
+mod m68k::ea;
+mod m68k::decode;
+use std::argparser::ArgParser;
+use std::argparser::ParseResult;
+use std::strbuf::len;
+use amiga::sys::*;
+use amiga::bus::*;
+use m68k::cpu::*;
+use m68k::ea::*;
+use m68k::decode::*;
+
+fn print_state(cpu: &Cpu) -> void {
+    var line: str8 = format!("{} {} sr={}", hex(cpu.pc - 4u32, 6), hex(cpu.ir, 4), hex(cpu.sr, 4));
+    var k: i64 = 0;
+    while k < 16 {
+        line = format!("{} {}{}={}", line, k < 8 ? "d" : "a", k & 7, hex(cpu.r[k], 8));
+        k += 1;
+    }
+    println!("{} cycles={}", line, cpu.bus.cycles);
+}
+
+fn main(argc: i32, args: list<str8>) -> i32 {
+    static_assert!(macos!() && aarch64!());
+    var ap: ArgParser = ArgParser::new("mla500", "Amiga 500 emulator (CPU and memory map only so far).");
+    ap.option("rom", "", "Kickstart ROM image, 256 KB or 512 KB", "");
+    ap.option("trace", "", "Execute this many instructions, printing the state before each", "0");
+    ap.flag("slow-ram", "", "Fit 512 KB of slow RAM at C00000");
+    ap.flag("version", "", "Print the version");
+    let r: ParseResult = ap.parse(argc, args);
+    if r.help_requested() {
+        ap.print_help();
+        return 0;
+    }
+    if r.has_error() {
+        eprintln!("error: {}", r.error());
+        return 2;
+    }
+    if r.flag("version") {
+        println!("mla500 0.1.0");
+        return 0;
+    }
+    let rom: str8 = r.get("rom");
+    if len(rom) == 0 {
+        eprintln!("error: --rom FILE is required (see --help)");
+        return 2;
+    }
+    var bus: Bus = Bus::amiga(r.flag("slow-ram"));
+    let problem: str8 = bus.load_rom(rom);
+    if len(problem) > 0 {
+        eprintln!("error: {}: {}", rom, problem);
+        return 1;
+    }
+    var cpu: Cpu = Cpu::new(bus);
+    cpu.reset();
+    println!("reset: pc={} ssp={}", hex(cpu.pc - 4u32, 6), hex(cpu.r[15], 8));
+    let count: i64 = r.get_i64("trace");
+    var n: i64 = 0;
+    while n < count && !cpu.halted {
+        print_state(&cpu);
+        cpu.step();
+        n += 1;
+    }
+    if cpu.halted {
+        eprintln!("error: the CPU halted on a double fault");
+        return 1;
+    }
+    return 0;
+}
