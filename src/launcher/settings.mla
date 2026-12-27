@@ -154,7 +154,7 @@ impl Settings {
         s.number("cpu-speed", "CPU speed", 1, 8, 1, "1", "1", "Times faster than an A500 the processor and the blitter are, 1 to 8. For games that were too much for an A500.");
         s.add("no-slow-ram", "Only 512 KB memory", Kind::Toggle, "off", "off", "Leave out the 512 KB memory expansion (A501), which many games need.");
         s.add("true-pitch", "Keep pitch at 60", Kind::Toggle, "off", "off", "With 60 frames a second, keep the pitch of the sound. Long samples get cut short.");
-        s.add("arrows", "Arrow keys as joystick", Kind::Toggle, "off", "off", "Use the arrow keys as a joystick, with right Alt or right Ctrl to fire. Left Cmd+J changes it while the game runs.");
+        s.add("arrows", "Arrow keys as joystick", Kind::Toggle, "off", "off", "Use the arrow keys as a joystick, with right Alt or right Ctrl to fire. Left Cmd+J or mla500cli arrows on changes it while the game runs.");
         s.number("mouse-speed", "Mouse speed", 10, 400, 10, "100", "100", "Mouse speed, 10 to 400.");
         s.sections.push("Tube TV");
         s.number("scanlines", "Scanlines", 0, 100, 5, "60", "60", "crt filter: dark gaps between lines, 0 to 100.");

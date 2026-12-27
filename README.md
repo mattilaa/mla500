@@ -91,7 +91,7 @@ port 2. These combinations with the **left** Command key are for the emulator:
 | Cmd-F | full screen |
 | Cmd-T | next filter |
 | Cmd-G | release or capture the mouse |
-| Cmd-J | use the arrow keys as the joystick, with right Alt or right Ctrl to fire (also `--arrows`) |
+| Cmd-J | use the arrow keys as the joystick, with right Alt or right Ctrl to fire (also `--arrows`, and `mla500cli arrows on`) |
 | Cmd-R | reset |
 
 Right Command is the right Amiga key, F11 the left Amiga key and F12 is Help. Other keys are in

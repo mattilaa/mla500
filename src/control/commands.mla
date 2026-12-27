@@ -59,7 +59,8 @@ impl Machine {
         let devices: fixedarray<str8, 3> = ["nothing", "mouse", "joystick"];
         text = format!("{}port1: {}\nport2: {}\n", text, devices[i64(self.cpu.bus.custom.input.devices[0])],
                        devices[i64(self.cpu.bus.custom.input.devices[1])]);
-        return format!("{}audio: {}\naudio copy: {}\ncpu speed: {}\nsync: {}\nfilter: {}\n", text, self.sound.device_text(), self.sound.copy_text(), self.cpu.bus.speed, self.fast ? "60" : "50", Look::filter_name(screen.look.filter));
+        return format!("{}audio: {}\naudio copy: {}\ncpu speed: {}\nsync: {}\nfilter: {}\narrows: {}\n", text, self.sound.device_text(), self.sound.copy_text(), self.cpu.bus.speed, self.fast ? "60" : "50", Look::filter_name(screen.look.filter),
+                       screen.look.arrows ? "joystick" : "keys");
     }
 
     fn disk_command(self: &mut Self, verb: str8, request: str8) -> str8 {
@@ -341,6 +342,14 @@ impl Machine {
                 return "error: use a whole number from 1 to 8";
             }
             self.cpu.bus.set_speed(times);
+            return "ok";
+        }
+        if same_text(verb, "arrows") {
+            let on: bool = same_text(word(request, 1), "on");
+            if !on && !same_text(word(request, 1), "off") {
+                return "error: use arrows on or arrows off";
+            }
+            screen.set_arrows(on);
             return "ok";
         }
         if same_text(verb, "blend") {
