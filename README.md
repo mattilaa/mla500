@@ -11,8 +11,8 @@ For macOS on Apple Silicon. Implemented so far:
   dual playfield
 - a window locked to the display's refresh, with a tube TV filter
 
-There are no sprites, blitter, sound, disk or input yet. Kickstart 1.3 starts, but stops at a
-white screen because the blitter draws what comes next.
+There are no sprites, blitter, sound, disk or input yet. Kickstart 1.3 starts, but its
+"insert disk" picture stays invisible until the blitter that draws it is emulated.
 
 ## Build
 

@@ -293,7 +293,12 @@ impl Bus {
             return 255u32;
         }
         self.sync_cias();
-        let value: u32 = high ? self.cia_b.read(reg) : self.cia_a.read(reg);
+        var value: u32 = high ? self.cia_b.read(reg) : self.cia_a.read(reg);
+        if !high && reg == 0 && (self.cia_b.port(1) & 8u32) == 0u32 {
+            // DF0 is selected: an empty drive with its head on track 0 pulls the disk change
+            // and track 0 inputs low. Left high, they would mean that a disk is inserted.
+            value = value & ~0x14u32;
+        }
         // Reading ICR releases the interrupt line.
         self.custom.set_cia_lines(self.cia_a.irq(), self.cia_b.irq());
         return value;
