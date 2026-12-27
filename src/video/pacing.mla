@@ -6,7 +6,9 @@
 ///
 /// Locked: every Amiga frame is shown for the same number of refreshes, so motion is
 /// perfectly even. The line is then tied to the display's refreshes. Unlocked: it moves at
-/// exactly 49.92 or 60 frames a second, and refreshes that span two frames show a mix of both.
+/// exactly 49.92 or 60 frames a second. Refreshes that span two frames show a mix of both on a slow
+/// display. On a fast one they show the longer one: there the mix makes fine patterns that scroll
+/// flicker, as it alternates with sharp pictures, and hides an unevenness of only 4 ms.
 
 pub struct Pacer {
     // The 60 Hz mode.
@@ -139,6 +141,18 @@ impl Pacer {
         }
         let share: f64 = (self.place - f64(newest)) * 1000000000.0 / (self.rate * self.period);
         return share < 0.0 ? 0.0 : share > 1.0 ? 1.0 : share;
+    }
+
+    /// @brief Whether refreshes may show a mix of two frames. `blend`: 0 only on displays below
+    /// 100 Hz, 1 always, 2 never.
+    pub fn mixes(self: &Self, blend: i64) -> bool {
+        return !self.locked && (blend == 1 || (blend == 0 && self.refresh < 99.0));
+    }
+
+    /// @brief The share of the newest frame, without a mix if `blend` says so.
+    pub fn share(self: &Self, newest: i64, blend: i64) -> f64 {
+        let exact: f64 = self.weight(newest);
+        return self.mixes(blend) ? exact : exact < 0.5 ? 0.0 : 1.0;
     }
 
     /// @brief True if the next picture should be drawn at once. Drawing late in a slow refresh

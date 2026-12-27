@@ -168,7 +168,7 @@ impl Machine {
             self.uploaded = self.cpu.bus.custom.frames;
             screen.upload(&self.cpu.bus.custom);
         }
-        let weight: f64 = self.paused ? 1.0 : self.pacer.weight(self.uploaded);
+        let weight: f64 = self.paused ? 1.0 : self.pacer.share(self.uploaded, self.blend);
         self.worker.release();
         return weight;
     }
@@ -273,7 +273,7 @@ impl Machine {
                 let seconds: f64 = f64(now - since) / 1000000000.0;
                 println!("{:.1f} refreshes/s, {:.1f} Amiga frames/s ({}), {:.1f} ms work per refresh, {}",
                          f64(refreshes) / seconds, f64(self.cpu.bus.custom.frames - frames) / seconds,
-                         self.pacer.locked ? "locked" : "blended",
+                         self.pacer.locked ? "locked" : self.pacer.mixes(self.blend) ? "blended" : "nearest",
                          f64(self.busy + drawing) / f64(refreshes) / 1000000.0, self.sound.report());
                 since = now;
                 refreshes = 0;

@@ -57,6 +57,11 @@ pub fn has_text(text: str8, part: str8) -> bool {
     return false;
 }
 
+/// @brief 0 for auto, 1 for on, 2 for off, or -1.
+pub fn blend_mode(text: str8) -> i64 {
+    return same_text(text, "auto") ? 0 : same_text(text, "on") ? 1 : same_text(text, "off") ? 2 : -1;
+}
+
 /// @brief 50 or 60, or -1 if the text is neither. The first names were pal and display.
 pub fn sync_mode(text: str8) -> i64 {
     return same_text(text, "50") || same_text(text, "pal") ? 50

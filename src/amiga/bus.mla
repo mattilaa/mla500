@@ -32,6 +32,10 @@ pub struct Bus {
     var cia_ticks: i64;
     var overlay: bool;
     var slow_ram: bool;
+    // How many times faster than an A500 the CPU runs, and the CPU cycles left over from
+    // dividing by that. Only the CPU's own work is sped up, not its waits for a device.
+    var speed: i64;
+    var spare: i64;
     var flat: bool;
     var cia_a: Cia;
     var cia_b: Cia;
@@ -52,6 +56,7 @@ impl Bus {
         var b: Bus {};
         b.mem = alloc_bytes(0x180000);
         b.slow_ram = slow_ram;
+        b.speed = 1;
         b.custom.power_on(b.mem);
         b.cia_a.reset();
         b.cia_b.reset();
@@ -193,6 +198,26 @@ impl Bus {
         return 10u32 + (10u32 - u32(self.cycles % 10)) % 10u32;
     }
 
+    // Advance over cycles of work inside the CPU, which are shorter on a faster one.
+    fn work(self: &mut Self, count: i64) -> void {
+        if self.speed <= 1 {
+            self.advance(count);
+            return;
+        }
+        self.spare += count;
+        // The chips count colour clocks of two cycles.
+        let whole: i64 = self.spare / (self.speed * 2) * 2;
+        self.spare -= whole * self.speed;
+        self.advance(whole);
+    }
+
+    /// @brief Run the CPU `times` faster than on an A500, and the blitter with it.
+    pub fn set_speed(self: &mut Self, times: i64) -> void {
+        self.speed = times;
+        self.spare = 0;
+        self.custom.blits_per_clock = times > 1 ? times * 2 : 1;
+    }
+
     // Advance over one bus cycle to `addr`, including any wait for the device.
     fn bus_cycle(self: &mut Self, addr: u32) -> void {
         if !self.flat {
@@ -210,7 +235,7 @@ impl Bus {
                 self.custom.cpu_slot = true;
             }
         }
-        self.advance(4);
+        self.work(4);
     }
 
     // ---- memory ----
@@ -287,7 +312,7 @@ impl Bus {
 
     /// @brief Internal CPU cycles during which the bus is free.
     pub fn idle(self: &mut Self, count: u32) -> void {
-        self.advance(i64(count));
+        self.work(i64(count));
         if self.log_on {
             self.log_entry(0u32, count, 0u32, 0u32, 0u32, 0u32, 0u32);
         }

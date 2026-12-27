@@ -389,3 +389,34 @@ fn test_copper_can_wait_for_the_blitter() -> void {
     b.idle(40u32);
     same(0xFF0000u32, b.custom.colors[0] & 0xFFFFFFu32);
 }
+
+#[test]
+fn test_faster_machine() -> void {
+    // The same result, sooner, and the beam keeps its pace.
+    var slow: Bus = machine();
+    reg(&mut slow, 0x040u32, 0x09F0u32);
+    let normal: i64 = blit(&mut slow, 8u32, 16u32);
+    var b: Bus = machine();
+    b.set_speed(4);
+    reg(&mut b, 0x040u32, 0x09F0u32);
+    let faster: i64 = blit(&mut b, 8u32, 16u32);
+    expect_true(faster * 4 <= normal);
+    var k: u32 = 0u32;
+    while k < 256u32 {
+        same(slow.peek16(0x4000u32 + k), b.peek16(0x4000u32 + k));
+        k += 2u32;
+    }
+    // Work of the CPU takes a quarter of the time, also in small pieces.
+    let start: i64 = b.cycles;
+    k = 0u32;
+    while k < 1000u32 {
+        b.idle(2u32);
+        k += 1u32;
+    }
+    expect_eq_i64(500, b.cycles - start);
+    // Back to normal.
+    b.set_speed(1);
+    let before: i64 = b.cycles;
+    b.idle(100u32);
+    expect_eq_i64(100, b.cycles - before);
+}

@@ -108,6 +108,39 @@ fn test_original_speed_on_60_and_120_hz() -> void {
 }
 
 #[test]
+fn test_no_mix_on_fast_displays() -> void {
+    // At 120 Hz every refresh shows one whole frame, each for two or three refreshes, in order.
+    var s: Show = Show::open(120.0, false);
+    expect_false(s.pacer.mixes(0));
+    expect_true(s.pacer.mixes(1));
+    s.refresh(8333333);
+    var shown: i64 = -1;
+    var count: i64 = 0;
+    var n: i64 = 0;
+    while n < 1200 {
+        s.refresh(8333333);
+        let share: f64 = s.pacer.share(s.pacer.goal, 0);
+        expect_true(share == 0.0 || share == 1.0);
+        let frame: i64 = share == 1.0 ? s.pacer.goal : s.pacer.goal - 1;
+        if frame != shown {
+            expect_true(shown < 0 || frame == shown + 1);
+            expect_true(count >= 2 || n < 4);
+            shown = frame;
+            count = 0;
+        }
+        count += 1;
+        expect_true(count <= 3);
+        n += 1;
+    }
+    // Slow displays mix, unless told not to; locked ones never do.
+    s = Show::open(60.0, false);
+    expect_true(s.pacer.mixes(0));
+    expect_false(s.pacer.mixes(2));
+    s = Show::open(50.0, false);
+    expect_false(s.pacer.mixes(1));
+}
+
+#[test]
 fn test_stalls_do_not_slow_the_machine() -> void {
     var k: i64 = 0;
     while k < 2 {

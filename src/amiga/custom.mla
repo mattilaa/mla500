@@ -46,6 +46,8 @@ pub struct Custom {
     // Colour clock that `tick` will run next, and whether the CPU has it.
     var h: u32;
     var cpu_slot: bool;
+    // Blitter steps per colour clock: more than one on a faster machine, without using slots.
+    var blits_per_clock: i64;
     var blit: Blitter;
     var disk: Floppy;
     var sprites: Sprites;
@@ -339,6 +341,16 @@ impl Custom {
 
     // The blitter gets the slots that no other DMA and not the CPU uses.
     fn run_blitter(self: &mut Self, h: u32) -> void {
+        if self.blits_per_clock > 1 {
+            var k: i64 = 0;
+            while k < self.blits_per_clock && self.blitter_enabled() {
+                if self.blit.step() {
+                    self.request_interrupt(0x0040u32);
+                }
+                k += 1;
+            }
+            return;
+        }
         if !self.blitter_enabled() || (self.blit.needs_bus() && (self.cpu_slot || self.slot_taken(h))) {
             return;
         }
@@ -350,7 +362,7 @@ impl Custom {
     /// @brief True if the CPU, which has waited for `waited` slots, has to leave the next
     /// one to the blitter. Without BLTPRI it gets a turn after three.
     pub fn blitter_first(self: &Self, waited: i32) -> bool {
-        return self.blitter_enabled() && self.blit.needs_bus()
+        return self.blits_per_clock <= 1 && self.blitter_enabled() && self.blit.needs_bus()
             && (waited < 3 || (self.regs[0x096 / 2] & 0x0400u16) != 0u16);
     }
 

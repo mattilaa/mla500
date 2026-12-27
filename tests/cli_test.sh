@@ -73,6 +73,13 @@ expect "no output device" audio-copy "no such device"
 expect "no output device" audio-device "no such device"
 expect "from 0 to 100" set stereo 101
 works channel 3 0
+works cpu-speed 4
+expect "cpu speed: 4" status
+expect "1 to 8" cpu-speed 9
+works cpu-speed 1
+works blend off
+works blend auto
+expect "auto, on or off" blend maybe
 works sync 60
 works sync 50
 expect "50 or sync 60" sync 55

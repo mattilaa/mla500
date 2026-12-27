@@ -59,7 +59,7 @@ impl Machine {
         let devices: fixedarray<str8, 3> = ["nothing", "mouse", "joystick"];
         text = format!("{}port1: {}\nport2: {}\n", text, devices[i64(self.cpu.bus.custom.input.devices[0])],
                        devices[i64(self.cpu.bus.custom.input.devices[1])]);
-        return format!("{}audio: {}\naudio copy: {}\nsync: {}\nfilter: {}\n", text, self.sound.device_text(), self.sound.copy_text(), self.fast ? "60" : "50", Look::filter_name(screen.look.filter));
+        return format!("{}audio: {}\naudio copy: {}\ncpu speed: {}\nsync: {}\nfilter: {}\n", text, self.sound.device_text(), self.sound.copy_text(), self.cpu.bus.speed, self.fast ? "60" : "50", Look::filter_name(screen.look.filter));
     }
 
     fn disk_command(self: &mut Self, verb: str8, request: str8) -> str8 {
@@ -334,6 +334,22 @@ impl Machine {
         if same_text(verb, "set") {
             return screen.look.set(word(request, 1), word(request, 2)) ? "ok"
                 : "error: use set NAME VALUE with scanlines, curvature, mask, glow, softness, vignette, volume or stereo (0-100), brightness (50-200) or mouse-speed (10-400)";
+        }
+        if same_text(verb, "cpu-speed") {
+            let times: i64 = whole_number(word(request, 1), 1, 8);
+            if times < 1 {
+                return "error: use a whole number from 1 to 8";
+            }
+            self.cpu.bus.set_speed(times);
+            return "ok";
+        }
+        if same_text(verb, "blend") {
+            let blend: i64 = blend_mode(word(request, 1));
+            if blend < 0 {
+                return "error: use blend auto, on or off";
+            }
+            self.blend = blend;
+            return "ok";
         }
         if same_text(verb, "sync") {
             let mode: i64 = sync_mode(word(request, 1));
