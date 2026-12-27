@@ -63,8 +63,8 @@ struct Picture {
         if (at.x >= 144 || s.glow <= 0.0) return 0.0;
         float3 wide = 0.0;
         float total = 0.0;
-        for (int j = -3; j <= 3; j++)
-            for (int i = -3; i <= 3; i++) {
+        for (int j = -5; j <= 5; j++)
+            for (int i = -5; i <= 5; i++) {
                 float3 sum = 0.0;
                 for (int k = 0; k < 10; k++)
                     sum += mixed((at.x + i) * 5 + k % 5, ((at.y - 576 + j) * 2 + k / 5) * tall);

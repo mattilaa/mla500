@@ -16,6 +16,8 @@ pub struct Pacer {
     // Unlocked: how long the newest frame has been on, in Amiga frames.
     var phase: f64;
     var skipped: bool;
+    // Unlocked: mean time between refreshes in ns, without the missed ones.
+    var mean_ns: f64;
     // Measured refresh rate.
     var last_ns: i64;
     var total_ns: i64;
@@ -38,6 +40,7 @@ impl Pacer {
         var p: Pacer {};
         p.reported = refresh;
         p.set_refresh(refresh, fast);
+        p.mean_ns = 1000000000.0 / p.refresh;
         return p;
     }
 
@@ -63,6 +66,19 @@ impl Pacer {
         self.left = 0;
     }
 
+    // Amiga frames in one refresh when unlocked.
+    fn span(self: &Self) -> f64 {
+        return Pacer::pal_rate() * self.mean_ns / 1000000000.0;
+    }
+
+    /// @brief A refresh took `elapsed` ns and `missed` others went by in that time. The
+    /// original speed follows the clock, even while the display is slower than it says.
+    pub fn follow(self: &mut Self, elapsed: i64, missed: i64) -> void {
+        let time: f64 = f64(elapsed) - f64(missed) * 1000000000.0 / self.refresh;
+        self.mean_ns += (time - self.mean_ns) / 32.0;
+        self.missed(missed);
+    }
+
     /// @brief Amiga frames per second.
     pub fn frame_rate(self: &Self) -> f64 {
         return self.locked ? self.refresh / f64(self.repeats) : Pacer::pal_rate();
@@ -78,7 +94,7 @@ impl Pacer {
             self.left = self.repeats - 1;
             return 1;
         }
-        self.phase += Pacer::pal_rate() / self.refresh;
+        self.phase += self.span();
         let count: i64 = i64(self.phase);
         self.phase -= f64(count);
         self.skipped = count > 1;
@@ -101,7 +117,7 @@ impl Pacer {
 
     /// @brief Share of the newest frame in this refresh; the rest is the one before it.
     pub fn weight(self: &Self) -> f64 {
-        let span: f64 = Pacer::pal_rate() / self.refresh;
+        let span: f64 = self.span();
         if self.locked || self.skipped || self.phase >= span {
             return 1.0;
         }

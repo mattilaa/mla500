@@ -225,8 +225,10 @@ impl Machine {
                     mean = 1000000000.0 / pacer.refresh;
                 }
                 let missed: i64 = (now - last + period / 2) / period - 1;
+                if missed < 4 {
+                    pacer.follow(now - last, missed > 0 ? missed : 0);
+                }
                 if missed > 0 && missed < 4 {
-                    pacer.missed(missed);
                     // Start drawing earlier.
                     margin = margin < period ? margin + 250000 : margin;
                 } else if mean > f64(period) * 1.002 && margin < period * 3 / 4 {
