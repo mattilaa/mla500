@@ -122,7 +122,7 @@ impl Sound {
     /// drives, given their ring of head steps and the number of those. Returns the pace for Paula in a machine that runs at `speed`
     /// times the speed of a real one.
     pub fn feed(self: &mut Self, frames: ptr<f32>, made: i64, steps: ptr<i64>, step_count: i64,
-                speed: f64) -> i64 {
+                speed: f64) -> f64 {
         let count: i64 = made - self.taken;
         let first: i64 = self.taken;
         self.taken = made;
@@ -148,7 +148,7 @@ impl Sound {
                 self.correct();
             }
         }
-        return i64(65536.0 / speed * (1.0 + self.trim));
+        return (1.0 + self.trim) / speed;
     }
 
     fn correct(self: &mut Self) -> void {

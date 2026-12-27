@@ -286,3 +286,36 @@ fn test_drive_sounds() -> void {
     }
     expect_true(listen(&mut d, &b.custom.disk, 104000, 480) < 0.001);
 }
+
+#[test]
+fn test_samples_keep_in_step_at_60_hz() -> void {
+    // The machine takes 5/6 of the time. Its sample ends at the same clock, and there are
+    // 5/6 of the sound frames.
+    var p: Paula {};
+    p.power_on();
+    p.set_speed(5.0 / 6.0, false);
+    p.write(0, 3u32, 200u32);
+    p.write(0, 5u32, 0x4040u32);
+    var clocks: i64 = 0;
+    while p.channels[0].state != 3u32 && clocks < 1000 {
+        p.run(1, 0u32);
+        clocks += 1;
+    }
+    expect_eq_i64(200, clocks);
+    p.run(3546895 - clocks, 0u32);
+    expect_true(p.made > 39990 && p.made < 40010);
+    // With its true pitch the sample takes longer.
+    var q: Paula {};
+    q.power_on();
+    q.set_speed(5.0 / 6.0, true);
+    q.write(0, 3u32, 200u32);
+    q.write(0, 5u32, 0x4040u32);
+    clocks = 0;
+    while q.channels[0].state != 3u32 && clocks < 1000 {
+        q.run(1, 0u32);
+        clocks += 1;
+    }
+    expect_eq_i64(241, clocks);
+    q.run(3546895 - clocks, 0u32);
+    expect_true(q.made > 39990 && q.made < 40010);
+}

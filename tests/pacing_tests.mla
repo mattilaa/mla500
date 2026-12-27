@@ -38,6 +38,18 @@ fn test_no_lock_when_the_speed_would_be_far_off() -> void {
 }
 
 #[test]
+fn test_original_speed_locks_on_50_and_100_hz() -> void {
+    let rates: list<f64> = [50.0, 100.0, 49.92, 60.0, 120.0, 48.0, 75.0];
+    var k: i64 = 0;
+    while k < 7 {
+        let p: Pacer = Pacer::new(rates[k], false);
+        expect_true(p.locked == (k < 3));
+        expect_true(p.frame_rate() > 49.4 && p.frame_rate() < 50.5);
+        k += 1;
+    }
+}
+
+#[test]
 fn test_original_speed_on_60_hz() -> void {
     var p: Pacer = Pacer::new(60.0, false);
     var frames: i64 = 0;
@@ -127,4 +139,23 @@ fn test_full_speed_returns_after_a_slowdown() -> void {
     }
     near(120.0, p.refresh);
     expect_eq_i64(2, p.repeats);
+}
+
+#[test]
+fn test_original_speed_on_a_display_that_falls_short() -> void {
+    // It says 120 Hz and gives 103, but pictures drawn at once seem to be fast.
+    var p: Pacer = Pacer::new(120.0, false);
+    var now: i64 = 1000000000;
+    var frames: i64 = 0;
+    var n: i64 = 0;
+    while n < 1030 {
+        frames += p.next();
+        let took: i64 = p.hurry() ? 6000000 : 9708738;
+        now += took;
+        p.measure(now, false);
+        p.follow(took, 0);
+        n += 1;
+    }
+    let rate: f64 = f64(frames) * 1000000000.0 / f64(now - 1000000000);
+    expect_true(rate > 49.5 && rate < 50.4);
 }

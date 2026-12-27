@@ -61,7 +61,8 @@ fn main(argc: i32, args: list<str8>) -> i32 {
     ap.flag("headless", "", "Run without a window, controlled by mla500cli");
     ap.flag("demo", "", "Run the built-in scrolling demo instead of a ROM");
     ap.flag("no-slow-ram", "", "Leave out the 512 KB memory expansion (A501), which many games need");
-    ap.option("sync", "", "display: one Amiga frame per 60 Hz refresh, 20% faster than PAL; pal: original speed, blended", "display");
+    ap.option("sync", "", "Frames a second. 50: original speed; 60: like a US machine, 20% faster and perfectly even", "50");
+    ap.flag("true-pitch", "", "With --sync 60, keep the pitch of the sound. Long samples get cut short");
     ap.flag("fullscreen", "", "Start in full screen");
     ap.option("filter", "", "crt (tube TV), smooth (rounded edges), sharp or raw", "crt");
     ap.option("scanlines", "", "crt: dark gaps between lines, 0-100", "60");
@@ -112,10 +113,9 @@ fn main(argc: i32, args: list<str8>) -> i32 {
     options.set("brightness", r.get("brightness"), "50 to 200");
     options.set("mouse-speed", r.get("mouse-speed"), "10 to 400");
     options.look.arrows = r.flag("arrows");
-    let sync: str8 = r.get("sync");
-    let lock: bool = same_text(sync, "display");
-    if !lock && !same_text(sync, "pal") && len(options.problem) == 0 {
-        options.problem = "--sync must be display or pal";
+    let sync: i64 = sync_mode(r.get("sync"));
+    if sync < 0 && len(options.problem) == 0 {
+        options.problem = "--sync must be 50 or 60";
     }
     let frames: i64 = whole_number(r.get("frames"), 1, 1000000);
     let height: i64 = whole_number(r.get("height"), 288, 4320);
@@ -185,6 +185,8 @@ fn main(argc: i32, args: list<str8>) -> i32 {
     if len(path) > 0 {
         return m.screenshot(options.look, path, frames, height);
     }
+    m.fast = sync == 60;
+    m.true_pitch = r.flag("true-pitch");
     m.sound.power_on();
     m.sound.mixer.set_volume(f64(volume) / 100.0);
     m.sound.mixer.set_separation(f64(stereo) / 100.0);
@@ -204,7 +206,7 @@ fn main(argc: i32, args: list<str8>) -> i32 {
             eprintln!("warning: mla500cli cannot be used: {}: {}", place, problem);
         }
     }
-    let result: i32 = m.play(options.look, r.flag("fullscreen"), r.flag("headless"), lock, r.flag("stats"));
+    let result: i32 = m.play(options.look, r.flag("fullscreen"), r.flag("headless"), r.flag("stats"));
     if m.server.is_open() {
         m.server.hang_up();
         remove_socket(place);

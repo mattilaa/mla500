@@ -6,6 +6,7 @@ mod amiga::sys;
 mod amiga::custom;
 mod amiga::input;
 mod video::keys;
+mod video::pacing;
 mod control::words;
 mod video::shader;
 use std::strbuf::len;
@@ -13,6 +14,7 @@ use amiga::sys::*;
 use amiga::custom::*;
 use amiga::input::*;
 use video::keys::*;
+use video::pacing::*;
 use control::words::*;
 use video::shader::*;
 
@@ -36,6 +38,9 @@ extern fn strdup(text: ptr<u8>) -> str8;
 extern fn SDL_CreateWindow(title: str8, w: i32, h: i32, flags: u64) -> ptr<u8>;
 extern fn SDL_GetWindowFlags(window: ptr<u8>) -> u64;
 extern fn SDL_SetWindowFullscreen(window: ptr<u8>, fullscreen: bool) -> bool;
+extern fn SDL_SetWindowFullscreenMode(window: ptr<u8>, mode: ptr<f32>) -> bool;
+extern fn SDL_GetClosestFullscreenDisplayMode(display: u32, w: i32, h: i32, refresh: f32, dense: bool, mode: ptr<f32>) -> bool;
+extern fn SDL_GetDesktopDisplayMode(display: u32) -> ptr<f32>;
 extern fn SDL_GetDisplayForWindow(window: ptr<u8>) -> u32;
 extern fn SDL_GetCurrentDisplayMode(display: u32) -> ptr<f32>;
 
@@ -134,6 +139,8 @@ pub struct Screen {
     var renderer: ptr<u8>;
     var state: ptr<u8>;
     var texture: ptr<u8>;
+    // Made by the first pass of the shader.
+    var linear: ptr<u8>;
     // Drawn into instead of a window, for screenshots and tests.
     var target: ptr<u8>;
     var event: ptr<u8>;
@@ -144,6 +151,9 @@ pub struct Screen {
     var long_field: bool;
     var open: bool;
     var fullscreen: bool;
+    // The 60 Hz mode.
+    var fast: bool;
+    var full_mode: ptr<f32>;
     // Requests for the main loop: a file dropped on the window ("" if none), and a reset.
     var dropped: str8;
     var reset_wanted: bool;
@@ -200,10 +210,13 @@ impl Screen {
             self.state = SDL_CreateGPURenderState(self.renderer, create);
             // SDL_PIXELFORMAT_ARGB8888, static access
             self.texture = SDL_CreateTexture(self.renderer, 0x16362004u32, 0, 720, 576);
-            if Screen::missing(self.state) || Screen::missing(self.texture) {
+            // SDL_PIXELFORMAT_RGBA64_FLOAT, render target
+            self.linear = SDL_CreateTexture(self.renderer, 0x1A204008u32, 2, 720, 720);
+            if Screen::missing(self.state) || Screen::missing(self.texture) || Screen::missing(self.linear) {
                 return SDL_GetError();
             }
             SDL_SetTextureBlendMode(self.texture, 0u32);
+            SDL_SetTextureBlendMode(self.linear, 0u32);
             self.event = alloc_bytes(128);
             self.uniforms = ptr_from_address<f32>(ptr_address(alloc_bytes(64)));
         }
@@ -272,9 +285,39 @@ impl Screen {
         }
     }
 
+    pub fn set_fast(self: &mut Self, fast: bool) -> void {
+        self.fast = fast;
+        if self.fullscreen {
+            self.choose_mode();
+        }
+    }
+
+    // In full screen the display can change its refresh rate, so that every Amiga frame
+    // lasts for whole refreshes. It keeps the desktop's rate if that is good or nothing is.
+    fn choose_mode(self: &mut Self) -> void {
+        unsafe {
+            if ptr_address(self.full_mode) == 0u64 {
+                // SDL_DisplayMode: display, format, w, h, density, refresh rate, ...
+                self.full_mode = ptr_from_address<f32>(ptr_address(alloc_bytes(64)));
+            }
+            let display: u32 = SDL_GetDisplayForWindow(self.window);
+            let desktop: ptr<f32> = SDL_GetDesktopDisplayMode(display);
+            let mode: ptr<f32> = self.full_mode;
+            var found: bool = false;
+            if ptr_address(desktop) != 0u64 && !Pacer::suits(f64(desktop[5]), self.fast) {
+                let size: ptr<i32> = ptr_from_address<i32>(ptr_address(desktop));
+                found = SDL_GetClosestFullscreenDisplayMode(display, size[2], size[3],
+                    self.fast ? f32(60.0) : f32(50.0), true, mode);
+                found = found && Pacer::suits(f64(mode[5]), self.fast) && mode[4] >= desktop[4];
+            }
+            SDL_SetWindowFullscreenMode(self.window, found ? mode : ptr_from_address<f32>(0u64));
+        }
+    }
+
     pub fn toggle_fullscreen(self: &mut Self) -> void {
         self.fullscreen = !self.fullscreen;
         self.capture_mouse(self.fullscreen);
+        self.choose_mode();
         unsafe {
             SDL_SetWindowFullscreen(self.window, self.fullscreen);
         }
@@ -522,11 +565,21 @@ impl Screen {
             u[11] = self.look.glow;
             u[12] = self.look.softness;
             u[13] = self.look.vignette;
+            u[14] = f32(1.0);
+            var whole: fixedarray<f32, 4> = [f32(0.0), f32(0.0), f32(720.0), f32(720.0)];
+            SDL_SetRenderTarget(self.renderer, self.linear);
+            SDL_SetGPURenderStateFragmentUniforms(self.state, 0u32, u, 64u32);
+            SDL_SetGPURenderState(self.renderer, self.state);
+            SDL_RenderTexture(self.renderer, self.texture, Screen::null(), &mut whole[0]);
+            SDL_SetGPURenderState(self.renderer, Screen::null());
+            // Back to the window, or to the picture drawn off screen. This also starts the pass.
+            SDL_SetRenderTarget(self.renderer, self.target);
+            u[14] = f32(0.0);
             SDL_SetRenderDrawColor(self.renderer, 0u8, 0u8, 0u8, 255u8);
             SDL_RenderClear(self.renderer);
             SDL_SetGPURenderStateFragmentUniforms(self.state, 0u32, u, 64u32);
             SDL_SetGPURenderState(self.renderer, self.state);
-            SDL_RenderTexture(self.renderer, self.texture, Screen::null(), &mut rect[0]);
+            SDL_RenderTexture(self.renderer, self.linear, Screen::null(), &mut rect[0]);
             SDL_SetGPURenderState(self.renderer, Screen::null());
         }
     }

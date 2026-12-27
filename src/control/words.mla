@@ -37,6 +37,12 @@ pub fn level(text: str8, normal: i64) -> i64 {
     return same_text(text, "off") ? 0 : same_text(text, "on") ? normal : whole_number(text, 0, 100);
 }
 
+/// @brief 50 or 60, or -1 if the text is neither. The first names were pal and display.
+pub fn sync_mode(text: str8) -> i64 {
+    return same_text(text, "50") || same_text(text, "pal") ? 50
+        : same_text(text, "60") || same_text(text, "display") ? 60 : -1;
+}
+
 /// @brief Part `index` of `text`, cut at `mark` characters, or "" if there are fewer.
 pub fn part(text: str8, index: i64, mark: i32) -> str8 {
     var start: i64 = 0;

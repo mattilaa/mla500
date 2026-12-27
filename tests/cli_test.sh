@@ -68,6 +68,9 @@ works set brightness 120
 works set volume 50
 expect "from 0 to 100" set stereo 101
 works channel 3 0
+works sync 60
+works sync 50
+expect "50 or sync 60" sync 55
 works drive-sound off
 works drive-sound on
 works drive-sound 30

@@ -103,8 +103,9 @@ for both programs.
 - You can hear the floppy drives: every head step, the motor, and disks going in and out.
   `--drive-sound off`, or `mla500cli drive-sound off` while it runs, makes them silent; a number
   from 0 to 100 sets their level. `on` is 50.
-- With `--sync display`, music plays 20% faster on a 60 Hz display, like PAL games on an NTSC
-  Amiga, but at its true pitch.
+- With `--sync 60`, sound is 20% faster and higher, so that music and samples stay in step.
+  `--true-pitch` keeps the pitch, but then long samples, like the drum loops of Xenon 2, are cut
+  short.
 - `--stats` shows how much sound is waiting and whether there were gaps.
 
 A four-channel processor written in mlang mixes Paula's channels inside the HAL callback of
@@ -113,11 +114,14 @@ needed.
 
 ### Motion
 
-- `--sync display` (default) shows every Amiga frame for the same number of refreshes, so
-  scrolling is perfectly even. On a 60 or 120 Hz display PAL software runs at 60 frames a
-  second, 20% faster than on a real machine.
-- `--sync pal` keeps the original speed and blends neighbouring frames instead.
+- `--sync 50` (default) runs games at their original speed. A display that is set to 50 or 100
+  Hz shows every Amiga frame for the same time, so scrolling is perfectly even; with
+  `--fullscreen` the display switches to 50 Hz by itself if it can. At other rates neighbouring
+  frames are blended.
+- `--sync 60` runs everything at 60 frames a second, 20% faster than a PAL machine, and is
+  perfectly even on a 60 or 120 Hz display. It suits games made for US machines.
 
+`mla500cli sync 50` and `sync 60` change the speed while the machine runs.
 `--stats` prints the measured rates.
 
 ### Filters
