@@ -45,7 +45,9 @@ build/mla500 --help                 # all options
 Kickstart is copyrighted and not included: supply your own 256 KB or 512 KB image. Git
 ignores `roms/` and `adfs/`. Many games need the memory expansion; `--no-slow-ram` leaves it out.
 
-Games on several disks ask for the next one. Wait until loading stops, then change it:
+Games on several disks ask for the next one. Change it then, and not while a game loads: many run
+whatever they read, and crash with the wrong disk. After a crash the window stays open, and left
+Cmd+R starts the Amiga again.
 
 ```sh
 build/mla500cli insert df0 adfs/disk2.adf

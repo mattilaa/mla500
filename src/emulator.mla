@@ -129,6 +129,16 @@ impl Machine {
         self.worker.release();
     }
 
+    // Say what is known about a crash. Programs do this when they read the wrong disk.
+    fn tell_crash(self: &Self) -> void {
+        eprintln!("The Amiga crashed: a double fault stopped its CPU. Left Cmd+R or mla500cli reset starts it again.");
+        eprintln!("  after {:.1f} s, pc={} sp={} sr={} ir={}, last disk change after {:.1f} s",
+                  f64(self.cpu.bus.custom.frames) / Pacer::pal_rate(), hex(self.cpu.pc - 4u32, 8), hex(self.cpu.r[15], 8),
+                  hex(self.cpu.sr, 4), hex(self.cpu.ir, 4),
+                  f64(self.changed_at) / Pacer::pal_rate());
+        flush_output();
+    }
+
     // Choose the frame for the next refresh, which is drawn at time `ns`.
     fn plan(self: &mut Self, ns: f64) -> void {
         self.worker.hold();
@@ -192,8 +202,9 @@ impl Machine {
         var drawing: i64 = 0;
         var since: i64 = monotonic_ns();
         var last: i64 = since;
-        var halted: bool = false;
-        while screen.open && !halted {
+        // A crashed Amiga stays on, with its last picture, until it is reset.
+        var told: bool = false;
+        while screen.open {
             self.take_input(&mut screen);
             self.take_commands(&mut screen);
             self.worker.hold();
@@ -253,7 +264,10 @@ impl Machine {
             } else if margin > 3000000 {
                 margin -= 1000;
             }
-            halted = self.cpu.halted;
+            if self.cpu.halted && !told {
+                self.tell_crash();
+            }
+            told = self.cpu.halted;
             refreshes += 1;
             if stats && now - since >= 1000000000 {
                 let seconds: f64 = f64(now - since) / 1000000000.0;
@@ -276,6 +290,6 @@ impl Machine {
         self.sound.copy.close();
         self.sound.close();
         screen.close();
-        return self.halted();
+        return 0;
     }
 }

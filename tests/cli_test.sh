@@ -96,4 +96,25 @@ works power-off
 wait $server || fail "exit code"
 [ -e "$socket" ] && fail "the socket is still there"
 expect "no mla500 is listening" status
+
+# A ROM that crashes when the left mouse button is down: wait for it, then make the stack
+# pointer and an address odd. The machine must stay on and start again after a reset.
+{ printf '\x00\x00\x10\x00\x00\xfc\x00\x08\x08\x39\x00\x06\x00\xbf\xe0\x01\x66\xf6'
+  printf '\x2e\x7c\x00\x00\x00\x01\x4a\x79\x00\x00\x00\x01'; } > "$dir/crash.rom"
+truncate -s 262144 "$dir/crash.rom" 2>/dev/null || dd if=/dev/zero of="$dir/crash.rom" bs=1 count=0 seek=262144 2>/dev/null
+"$build/mla500" --rom "$dir/crash.rom" --headless --no-sound --socket "$socket" > "$dir/log" 2>&1 &
+server=$!
+for _ in $(seq 100); do [ -S "$socket" ] && break; sleep 0.1; done
+sleep 0.3
+expect "running" status
+works mouse down left
+sleep 0.3
+expect "crashed" status
+grep -q "The Amiga crashed" "$dir/log" || fail "no message about the crash"
+works mouse up left
+works reset
+sleep 0.3
+expect "running" status
+works power-off
+wait $server || fail "exit code after a crash"
 echo "all commands work"

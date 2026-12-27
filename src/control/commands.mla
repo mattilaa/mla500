@@ -48,7 +48,7 @@ impl Machine {
     }
 
     fn status(self: &Self, screen: &Screen) -> str8 {
-        var text: str8 = format!("ok\n{}\n", self.paused ? "paused" : "running");
+        var text: str8 = format!("ok\n{}\n", self.cpu.halted ? "crashed, reset to start again" : self.paused ? "paused" : "running");
         var n: i64 = 0;
         while n < 4 {
             let path: str8 = self.cpu.bus.custom.disk.drives[n].path;
