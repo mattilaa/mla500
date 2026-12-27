@@ -21,7 +21,7 @@ add_subdirectory(subprojects)
 set(MLA500_SRC "${CMAKE_CURRENT_SOURCE_DIR}/src")
 file(GLOB_RECURSE MLA500_SOURCES CONFIGURE_DEPENDS "${MLA500_SRC}/*.mla")
 set(MLA500_MLANG "${CMAKE_COMMAND}" -E env "MLANG_MODULE_PATH=${MLA500_SRC}"
-    "${MLANG_EXECUTABLE}" -Wno-unwrap)
+    "${MLANG_EXECUTABLE}" -Wno-unwrap -Wno-colon-if)
 set(MLA500_DATABASES)
 
 # For programs that open a window.
@@ -48,6 +48,7 @@ endfunction()
 
 mla500_program(mla500 "${MLA500_SRC}/main.mla" ${MLA500_SDL_FLAGS})
 mla500_program(mla500cli "${MLA500_SRC}/cli.mla")
+mla500_program(mla500launcher "${MLA500_SRC}/launcher.mla")
 
 enable_testing()
 add_subdirectory(tests)
