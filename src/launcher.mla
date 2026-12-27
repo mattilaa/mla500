@@ -1,0 +1,250 @@
+/// \file launcher.mla
+/// \brief mla500launcher: choose the options of mla500 in a menu, and start it.
+
+mod std::argparser;
+mod std::audio;
+mod std::env;
+mod std::fs;
+mod std::io;
+mod std::process;
+mod std::strbuf;
+mod std::time;
+mod tui::geometry;
+mod tui::input;
+mod tui::surface;
+mod tui::terminal;
+mod amiga::sys;
+mod launcher::settings;
+mod launcher::painter;
+mod launcher::app;
+use std::argparser::ArgParser;
+use std::argparser::ParseResult;
+use std::audio::output_device_count;
+use std::audio::output_device_name;
+use std::env::env_var;
+use std::fs::read_all_text;
+use std::fs::file_exists;
+use std::fs::cwd;
+use std::io::stdin;
+use std::io::read_keycode_nonblocking;
+use std::process::*;
+use std::strbuf::len;
+use std::strbuf::starts_with;
+use std::strbuf::rfind;
+use std::strbuf::sub;
+use std::strbuf::trim;
+use std::strbuf::free;
+use std::time::sleep_ms;
+use tui::geometry::*;
+use tui::input::*;
+use tui::surface::*;
+use tui::terminal::*;
+use amiga::sys::*;
+use launcher::settings::*;
+use launcher::painter::*;
+use launcher::app::*;
+
+extern fn _NSGetExecutablePath(path: ptr<u8>, size: ptr<u32>) -> i32;
+extern fn strdup(text: ptr<u8>) -> str8;
+extern fn getpid() -> i32;
+extern fn unlink(path: str8) -> i32;
+
+// mla500 is built and installed next to the launcher.
+fn emulator_path() -> str8 {
+    var size: u32 = 4096u32;
+    let path: ptr<u8> = alloc_bytes(4096);
+    unsafe {
+        if _NSGetExecutablePath(path, &mut size) != 0 {
+            return "mla500";
+        }
+        return format!("{}/mla500", folder_of(strdup(path)));
+    }
+}
+
+// Presets are also used from other folders.
+fn whole_path(path: str8) -> str8 {
+    return starts_with(path, "/") == 1 ? path : format!("{}/{}", cwd(), path);
+}
+
+fn sound_outputs() -> str8 {
+    var names: str8 = "";
+    var n: i64 = 0;
+    while n < output_device_count() {
+        names = format!("{}{}{}", names, n > 0 ? "\t" : "", output_device_name(n));
+        n += 1;
+    }
+    return names;
+}
+
+struct Game {
+    var child: Child;
+    var log: str8;
+};
+
+impl Game {
+    fn new() -> Game {
+        let folder: str8 = env_var("TMPDIR");
+        unsafe {
+            return Game { child: Child { handle: 0 },
+                log: format!("{}/mla500-launcher-{}.log", len(folder) > 0 ? folder : "/tmp", getpid()) };
+        }
+    }
+
+    // The shell sends the output to the log and becomes mla500. Closing the terminal does not
+    // stop the game.
+    fn start(self: &mut Self, app: &mut App) -> void {
+        var words: list<str8> = ["-c", "trap '' HUP; exec \"$@\" > \"$0\" 2>&1 < /dev/null", self.log, app.program];
+        let more: list<str8> = app.settings.arguments();
+        for text in more {
+            words.push(text);
+        }
+        let begun: result<Child, str8> = spawn_inherit("/bin/sh", words);
+        if begun.is_err() {
+            app.complain(format!("cannot start mla500: {}", begun.unwrap_err()));
+            return;
+        }
+        self.child = begun.unwrap();
+        app.running = true;
+        app.say("started. mla500cli controls it, x stops it");
+    }
+
+    fn last_line(self: &Self) -> str8 {
+        let text: result<str8, str8> = read_all_text(self.log);
+        if text.is_err() {
+            return "";
+        }
+        let lines: str8 = trim(text.unwrap());
+        let mark: i64 = rfind(lines, "\n");
+        return mark < 0 ? lines : sub(lines, mark + 1, len(lines) - mark - 1);
+    }
+
+    // Returns true if the game ended.
+    fn check(self: &mut Self, app: &mut App) -> bool {
+        if !app.running {
+            return false;
+        }
+        let poll: result<WaitPoll, str8> = self.child.try_wait();
+        if poll.is_ok() {
+            let state: WaitPoll = poll.unwrap();
+            if state.ready == 0 {
+                return false;
+            }
+            let line: str8 = self.last_line();
+            if state.status.success() == 1 || state.status.signaled() == 1 {
+                app.say("the game ended");
+            } else {
+                app.complain(len(line) > 0 ? line : "mla500 failed");
+            }
+        }
+        self.child.close();
+        app.running = false;
+        return true;
+    }
+
+    fn stop(self: &mut Self, app: &mut App) -> void {
+        self.child.kill(15);
+        app.say("stopping the game");
+    }
+}
+
+fn run(app: &mut App) -> i32 {
+    var terminal: Terminal = Terminal::begin();
+    if !terminal.active {
+        eprintln!("error: mla500launcher needs a terminal");
+        return 1;
+    }
+    var game: Game = Game::new();
+    var painter: Painter { lines: [], width: 0 };
+    var input: InputDecoder = InputDecoder::new();
+    var view: Rect = Rect::new(0, 0, 0, 0);
+    var dirty: bool = true;
+    var waited: i64 = 0;
+    var ticks: i64 = 0;
+    while app.wish != Wish::Quit {
+        let size: Rect = terminal_bounds();
+        if size.width != view.width || size.height != view.height {
+            view = size;
+            dirty = true;
+        }
+        var byte: i32 = read_keycode_nonblocking(stdin());
+        while byte >= 0 && app.wish == Wish::Nothing {
+            app.on_event(input.feed(byte), view);
+            waited = 0;
+            dirty = true;
+            byte = app.wish == Wish::Nothing ? read_keycode_nonblocking(stdin()) : -2;
+        }
+        if byte == -1 {
+            app.wish = Wish::Quit;
+        }
+        // A lone Escape is only known by the silence after it.
+        waited += 1;
+        if input.pending() && waited >= 5 {
+            app.on_event(input.expire(), view);
+            dirty = true;
+        }
+        if app.wish == Wish::Launch {
+            game.start(&mut app);
+            app.wish = Wish::Nothing;
+        } else if app.wish == Wish::Stop {
+            game.stop(&mut app);
+            app.wish = Wish::Nothing;
+        }
+        ticks += 1;
+        if ticks % 20 == 0 {
+            dirty = game.check(&mut app) || dirty;
+        }
+        if ticks % 100 == 0 && app.running && len(app.settings.get("stats")) == 2 {
+            app.say(game.last_line());
+            dirty = true;
+        }
+        dirty = app.tick() || dirty;
+        if dirty {
+            dirty = false;
+            let surface: Surface = Surface::new(view.width, view.height);
+            app.paint(surface);
+            painter.present(&surface);
+            surface.release();
+        }
+        sleep_ms(10);
+    }
+    terminal.finish();
+    if !app.running && file_exists(game.log) == 1 {
+        unsafe {
+            unlink(game.log);
+        }
+    }
+    return 0;
+}
+
+fn main(argc: i32, args: list<str8>) -> i32 {
+    var ap: ArgParser = ArgParser::new("mla500launcher", "Choose the options of mla500 in a menu, and start it.");
+    ap.option("preset", "p", "Open this preset (.mla500)", "");
+    ap.option("rom", "", "Kickstart ROM image to begin with", "");
+    ap.option("df0", "", "Disk to begin with", "");
+    ap.flag("print", "", "Print the mla500 command of the preset instead of opening the menu");
+    let r: ParseResult = ap.parse(argc, args);
+    if r.help_requested() {
+        ap.print_help();
+        return 0;
+    }
+    if r.has_error() {
+        eprintln!("error: {}", r.error());
+        return 2;
+    }
+    var app: App = App::new(sound_outputs(), emulator_path());
+    if len(r.get("preset")) > 0 && !app.load(whole_path(r.get("preset"))) {
+        eprintln!("error: {}", app.message);
+        return 1;
+    }
+    if len(r.get("rom")) > 0 {
+        app.settings.set(app.settings.index_of("rom"), whole_path(r.get("rom")));
+    }
+    if len(r.get("df0")) > 0 {
+        app.settings.set(app.settings.index_of("df0"), whole_path(r.get("df0")));
+    }
+    if r.flag("print") {
+        println!("{}", app.settings.command(app.program));
+        return 0;
+    }
+    return run(&mut app);
+}

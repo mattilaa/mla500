@@ -35,6 +35,7 @@ Controller ports (port1 and port2)
   unplug PORT                leave the port empty
   joystick [PORT] WORDS      hold up, down, left, right, fire or fire2; or release
   joystick [PORT] tap WORDS  the same for a moment
+  arrows on|off              use the arrow keys as the joystick, right Alt or right Ctrl fires
   mouse move DX DY           move the mouse
   mouse click BUTTON         click left, right or middle; also down and up
 

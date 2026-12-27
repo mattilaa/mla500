@@ -77,6 +77,12 @@ works cpu-speed 4
 expect "cpu speed: 4" status
 expect "1 to 8" cpu-speed 9
 works cpu-speed 1
+expect "arrows: keys" status
+works arrows on
+expect "arrows: joystick" status
+works arrows off
+expect "arrows: keys" status
+expect "arrows on or arrows off" arrows maybe
 works blend off
 works blend auto
 expect "auto, on or off" blend maybe

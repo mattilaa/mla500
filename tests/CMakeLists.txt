@@ -2,7 +2,7 @@
 # -O0 compiles several times faster and checks narrow_cast; the vectors below cover the
 # optimized build.
 foreach(name bus_tests blitter_tests chip_tests cpu_tests display_tests floppy_tests
-        input_tests pacing_tests paula_tests screen_tests sprite_tests words_tests)
+        input_tests launcher_tests pacing_tests paula_tests screen_tests sprite_tests words_tests)
     set(workdir "${CMAKE_BINARY_DIR}/run/${name}")
     file(MAKE_DIRECTORY "${workdir}")
     set(flags)
@@ -20,6 +20,10 @@ set_tests_properties(screen_tests PROPERTIES SKIP_REGULAR_EXPRESSION "no GPU")
 
 add_test(NAME cli_remote_control COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/cli_test.sh" "${CMAKE_BINARY_DIR}")
 set_tests_properties(cli_remote_control PROPERTIES LABELS unit SKIP_RETURN_CODE 77 TIMEOUT 60)
+
+add_test(NAME launcher_options COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/launcher_test.sh"
+    "${CMAKE_BINARY_DIR}" "${PROJECT_SOURCE_DIR}")
+set_tests_properties(launcher_options PROPERTIES LABELS unit TIMEOUT 60)
 
 add_test(NAME cli_bad_filter COMMAND "${CMAKE_BINARY_DIR}/mla500" --demo --glow 101)
 set_tests_properties(cli_bad_filter PROPERTIES LABELS unit

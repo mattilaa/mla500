@@ -1,0 +1,659 @@
+/// \file app.mla
+/// \brief The menu of the launcher: rows, keys, dialogs and painting. Runs nothing itself.
+
+mod std::strbuf;
+mod std::fs;
+mod tui::geometry;
+mod tui::surface;
+mod tui::theme;
+mod tui::input;
+mod tui::menu;
+mod tui::textfield;
+mod tui::dialog;
+mod tui::table;
+mod control::words;
+mod launcher::settings;
+mod launcher::painter;
+use std::strbuf::len;
+use std::strbuf::sub;
+use std::strbuf::byte_at;
+use std::strbuf::ends_with;
+use std::strbuf::clone;
+use std::strbuf::wrap_words;
+use std::fs::read_all_text;
+use std::fs::write_all_text;
+use std::fs::file_exists;
+use std::fs::is_dir;
+use std::fs::cwd;
+use tui::geometry::*;
+use tui::surface::*;
+use tui::theme::*;
+use tui::input::*;
+use tui::menu::Key;
+use tui::textfield::TextField;
+use tui::dialog::*;
+use tui::table::table_matches;
+use control::words::*;
+use launcher::settings::*;
+use launcher::painter::*;
+
+pub enum RowKind { Command, Section, Item };
+pub struct Row { var kind: RowKind; var index: i64; };
+
+/// What the program around the menu has to do.
+pub enum Wish { Nothing, Launch, Stop, Quit };
+
+/// What the file dialog is open for.
+enum Purpose { OpenPreset, SavePreset, PickFile };
+enum Question { Overwrite, OpenAnyway, QuitAnyway };
+
+pub struct App {
+    var settings: Settings;
+    var opened: list<bool>;
+    var cursor: i64;
+    var scroll: i64;
+    var program: str8;
+    var message: str8;
+    var trouble: bool;
+    var wish: Wish;
+    var running: bool;
+    // The preset in use, and its text when it was opened or saved.
+    var preset: str8;
+    var saved: str8;
+    var preset_folder: str8;
+    var editing: bool;
+    var typed: TextField;
+    var chooser: OpenSessionDialog;
+    var purpose: Purpose;
+    // The setting the chooser is for, and the path to save to after the question.
+    var picking: i64;
+    var target: str8;
+    var question: QuestionDialog;
+    var asking: Question;
+};
+
+fn command_label(index: i64) -> str8 {
+    return index == 0 ? "Launch" : index == 1 ? "Open preset..." : "Save preset...";
+}
+
+fn preset_pattern() -> str8 {
+    return ".*\\.[mM][lL][aA]500";
+}
+
+fn row_line(area: Rect, row: i32) -> Rect {
+    return Rect::new(area.x, area.y + row, area.width, 1);
+}
+
+impl App {
+    pub fn new(devices: str8, program: str8) -> App {
+        var opened: list<bool> = [true, true, true, false, false, false];
+        return App { settings: Settings::new(devices), opened: opened, cursor: 0, scroll: 0, program: program,
+            message: "", trouble: false, wish: Wish::Nothing, running: false, preset: "", saved: "",
+            preset_folder: "", editing: false, typed: TextField::new(""), chooser: OpenSessionDialog::new(),
+            purpose: Purpose::OpenPreset, picking: -1, target: "",
+            question: QuestionDialog::new("", ""), asking: Question::Overwrite };
+    }
+
+    pub fn say(self: &mut Self, text: str8) -> void {
+        self.message = text;
+        self.trouble = false;
+    }
+
+    pub fn complain(self: &mut Self, text: str8) -> void {
+        self.message = text;
+        self.trouble = true;
+    }
+
+    pub fn rows(self: &Self) -> list<Row> {
+        var rows: list<Row> = [];
+        var n: i64 = 0;
+        while n < 3 {
+            rows.push(Row { kind: RowKind::Command, index: n });
+            n += 1;
+        }
+        n = 0;
+        while n < self.settings.sections.len() {
+            rows.push(Row { kind: RowKind::Section, index: n });
+            var k: i64 = 0;
+            while self.opened[n] && k < self.settings.all.len() {
+                if self.settings.all[k].section == n {
+                    rows.push(Row { kind: RowKind::Item, index: k });
+                }
+                k += 1;
+            }
+            n += 1;
+        }
+        return rows;
+    }
+
+    fn row(self: &Self) -> Row {
+        let rows: list<Row> = self.rows();
+        return rows[self.cursor];
+    }
+
+    // Move the cursor to a setting, and open its section.
+    pub fn go_to(self: &mut Self, name: str8) -> void {
+        let index: i64 = self.settings.index_of(name);
+        self.open_section(self.settings.all[index].section, true);
+        let rows: list<Row> = self.rows();
+        var n: i64 = 0;
+        while n < rows.len() {
+            if rows[n].kind == RowKind::Item && rows[n].index == index {
+                self.cursor = n;
+            }
+            n += 1;
+        }
+    }
+
+    fn open_section(self: &mut Self, section: i64, on: bool) -> void {
+        var opened: list<bool> = std::copy(self.opened);
+        opened[section] = on;
+        self.opened = opened;
+    }
+
+    pub fn changed(self: &Self) -> bool {
+        return len(self.preset) > 0 && !same_text(self.saved, self.settings.to_text());
+    }
+
+    // ---- Presets ------------------------------------------------------------
+
+    pub fn load(self: &mut Self, path: str8) -> bool {
+        let text: result<str8, str8> = read_all_text(path);
+        if text.is_err() {
+            self.complain(format!("{}: {}", path, text.unwrap_err()));
+            return false;
+        }
+        // Settings that are missing in the file get their defaults.
+        var fresh: Settings = self.settings.defaults();
+        let problem: str8 = fresh.from_text(text.unwrap());
+        if same_text(problem, "not an mla500 preset") {
+            self.complain(format!("{}: {}", file_name(path), problem));
+            return false;
+        }
+        self.settings = fresh;
+        self.preset = clone(path);
+        self.preset_folder = folder_of(path);
+        self.saved = self.settings.to_text();
+        if len(problem) > 0 {
+            self.complain(format!("{}, {}", file_name(path), problem));
+        } else {
+            self.say(format!("opened {}", file_name(path)));
+        }
+        return true;
+    }
+
+    fn save(self: &mut Self, path: str8) -> void {
+        let text: str8 = self.settings.to_text();
+        let done: result<i32, str8> = write_all_text(path, text);
+        if done.is_err() {
+            self.complain(format!("{}: {}", path, done.unwrap_err()));
+            return;
+        }
+        self.preset = clone(path);
+        self.preset_folder = folder_of(path);
+        self.saved = text;
+        self.say(format!("saved {}", path));
+    }
+
+    // Presets belong next to the disks, unless another folder was used.
+    fn presets_folder(self: &Self) -> str8 {
+        return len(self.preset_folder) > 0 ? self.preset_folder : self.files_folder("df0");
+    }
+
+    // A new preset is named after the disk.
+    fn preset_name(self: &Self) -> str8 {
+        if len(self.preset) > 0 {
+            return file_name(self.preset);
+        }
+        let disk: str8 = file_name(self.settings.get("df0"));
+        return len(disk) > 4 ? format!("{}.mla500", sub(disk, 0, len(disk) - 4)) : "game.mla500";
+    }
+
+    // Where to look for a file: near the present one, then near other disks.
+    fn files_folder(self: &Self, name: str8) -> str8 {
+        let rom: bool = same_text(name, "rom");
+        let names: list<str8> = [name, "df0", "df1", "df2", "df3"];
+        var n: i64 = 0;
+        while n < (rom ? 1 : 5) {
+            let folder: str8 = folder_of(self.settings.get(names[n]));
+            if len(folder) > 0 && is_dir(folder) == 1 {
+                return folder;
+            }
+            n += 1;
+        }
+        let usual: str8 = rom ? "roms" : "adfs";
+        return is_dir(usual) == 1 ? usual : "";
+    }
+
+    // ---- Dialogs ------------------------------------------------------------
+
+    fn choose(self: &mut Self, purpose: Purpose, title: str8, pattern: str8, folder: str8) -> void {
+        self.purpose = purpose;
+        self.chooser.title = title;
+        self.chooser.file_pattern = pattern;
+        self.chooser.save_mode = purpose == Purpose::SavePreset;
+        self.chooser.open(folder);
+        if self.chooser.save_mode {
+            self.name_file(self.preset_name());
+        } else if self.chooser.files.len() > 0 {
+            // Usually the file is right here.
+            self.chooser.focus.selected = 2;
+        }
+    }
+
+    fn pick_file(self: &mut Self, index: i64) -> void {
+        let s: Setting = self.settings.all[index];
+        self.picking = index;
+        self.choose(Purpose::PickFile, s.kind == Kind::Rom ? "Choose Kickstart ROM (.rom)" : format!("Insert disk in {} (.adf)", s.name),
+            s.kind == Kind::Rom ? ".*\\.([rR][oO][mM]|[bB][iI][nN])" : ".*\\.[aA][dD][fF]", self.files_folder(s.name));
+        let now: str8 = file_name(s.value);
+        var n: i64 = 0;
+        while n < self.chooser.files.len() {
+            if same_text(self.chooser.files[n], now) {
+                self.chooser.file_selected = i32(n);
+            }
+            n += 1;
+        }
+    }
+
+    // Put a file name behind the folder in the path field.
+    fn name_file(self: &mut Self, name: str8) -> void {
+        let folder: str8 = self.chooser.directory;
+        self.chooser.path_field.set_text(format!("{}{}{}", folder, ends_with(folder, "/") == 1 ? "" : "/", name));
+    }
+
+    // A new preset needs no typed extension.
+    fn complete_name(self: &mut Self) -> void {
+        let path: str8 = self.chooser.path_field.text;
+        if len(file_name(path)) > 0 && is_dir(path) == 0 && !table_matches(preset_pattern(), path) {
+            self.chooser.path_field.set_text(format!("{}.mla500", path));
+        }
+    }
+
+    fn chooser_event(self: &mut Self, event: InputEvent, view: Rect) -> void {
+        let saving: bool = self.chooser.save_mode;
+        let path: str8 = clone(self.chooser.path_field.text);
+        let pane: i32 = self.chooser.focus.selected;
+        let row: i32 = self.chooser.file_selected;
+        let named: bool = !same_text(path, self.chooser.directory);
+        if saving && event.kind == InputKind::Menu && event.key == Key::Enter && pane == 0 {
+            self.complete_name();
+        }
+        self.chooser.on_event(event, view);
+        if saving && self.chooser.active {
+            let now: i32 = self.chooser.file_selected;
+            if pane == 2 && now != row && now >= 0 {
+                self.name_file(self.chooser.files[now]);
+            } else if pane != 0 && named && same_text(self.chooser.path_field.text, self.chooser.directory) {
+                // The dialog shows only the folder after changing it. Keep the name.
+                self.name_file(file_name(path));
+            }
+        }
+        self.finish_choice();
+    }
+
+    fn finish_choice(self: &mut Self) -> void {
+        if self.chooser.active {
+            return;
+        }
+        if !self.chooser.accepted {
+            self.say("cancelled");
+            return;
+        }
+        self.chooser.accepted = false;
+        let path: str8 = clone(self.chooser.accepted_path);
+        if self.purpose == Purpose::PickFile {
+            self.settings.set(self.picking, path);
+            self.say(format!("{}: {}", self.settings.all[self.picking].label, file_name(path)));
+        } else if self.purpose == Purpose::OpenPreset {
+            self.load(path);
+        } else if file_exists(path) == 1 && !same_text(path, self.preset) {
+            self.target = path;
+            self.ask(Question::Overwrite, "Save preset", format!("{} exists. Replace it?", file_name(path)));
+        } else {
+            self.save(path);
+        }
+    }
+
+    fn ask(self: &mut Self, asking: Question, title: str8, text: str8) -> void {
+        self.asking = asking;
+        self.question.title = title;
+        self.question.question = text;
+        self.question.open();
+    }
+
+    fn finish_question(self: &mut Self) -> void {
+        if self.question.active {
+            return;
+        }
+        if self.question.result != 1 {
+            self.say("cancelled");
+        } else if self.asking == Question::Overwrite {
+            self.save(self.target);
+        } else if self.asking == Question::OpenAnyway {
+            self.open_preset(true);
+        } else {
+            self.wish = Wish::Quit;
+        }
+    }
+
+    fn open_preset(self: &mut Self, anyway: bool) -> void {
+        if self.changed() && !anyway {
+            self.ask(Question::OpenAnyway, "Open preset", format!("Discard the changes to {}?", file_name(self.preset)));
+            return;
+        }
+        self.choose(Purpose::OpenPreset, "Open preset (.mla500)", preset_pattern(), self.presets_folder());
+    }
+
+    fn save_preset(self: &mut Self) -> void {
+        self.choose(Purpose::SavePreset, "Save preset (.mla500)", preset_pattern(), self.presets_folder());
+    }
+
+    /// @brief Call every 10 ms: the buttons of dialogs stay pressed for a moment. Returns true
+    /// if something changed.
+    pub fn tick(self: &mut Self) -> bool {
+        if self.question.active && self.question.pressed_button >= 0 {
+            self.question.tick();
+            self.finish_question();
+            return true;
+        }
+        if self.chooser.active && self.chooser.pressed_button >= 0 {
+            if self.chooser.save_mode && self.chooser.pressed_button == 0 {
+                self.complete_name();
+            }
+            self.chooser.tick();
+            self.finish_choice();
+            return true;
+        }
+        return false;
+    }
+
+    // ---- Keys ---------------------------------------------------------------
+
+    fn launch(self: &mut Self) -> void {
+        if self.running {
+            self.complain("the game is still running: x stops it");
+        } else if len(self.settings.get("rom")) == 0 && same_text(self.settings.get("demo"), "off") {
+            self.go_to("rom");
+            self.complain("choose a Kickstart ROM first: press Enter");
+        } else {
+            self.wish = Wish::Launch;
+        }
+    }
+
+    fn activate(self: &mut Self) -> void {
+        let row: Row = self.row();
+        if row.kind == RowKind::Section {
+            self.open_section(row.index, !self.opened[row.index]);
+        } else if row.kind == RowKind::Item {
+            let s: Setting = self.settings.all[row.index];
+            if s.kind == Kind::Rom || s.kind == Kind::Disk {
+                self.pick_file(row.index);
+            } else if s.kind == Kind::Number || s.kind == Kind::Text {
+                self.editing = true;
+                self.typed.set_text(s.value);
+            } else {
+                self.settings.set(row.index, s.moved(1));
+            }
+        } else if row.index == 0 {
+            self.launch();
+        } else if row.index == 1 {
+            self.open_preset(false);
+        } else {
+            self.save_preset();
+        }
+    }
+
+    fn edit(self: &mut Self, event: InputEvent) -> void {
+        let row: Row = self.row();
+        if event.kind == InputKind::Menu && event.key == Key::Escape && event.code < 32 {
+            self.editing = false;
+            self.say("value unchanged");
+        } else if event.kind == InputKind::Menu && event.key == Key::Enter {
+            let s: Setting = self.settings.all[row.index];
+            if self.settings.set(row.index, clone(self.typed.text)) {
+                self.editing = false;
+                self.say("value set");
+            } else {
+                self.complain(format!("{} must be a whole number from {} to {}", s.label, s.low, s.high));
+            }
+        } else {
+            self.typed.on_event(event);
+        }
+    }
+
+    fn adjust(self: &mut Self, steps: i64) -> void {
+        let row: Row = self.row();
+        if row.kind == RowKind::Item {
+            let s: Setting = self.settings.all[row.index];
+            if s.kind != Kind::Rom && s.kind != Kind::Disk && s.kind != Kind::Text {
+                self.settings.set(row.index, s.moved(steps));
+            }
+        }
+    }
+
+    fn clear_value(self: &mut Self) -> void {
+        let row: Row = self.row();
+        if row.kind == RowKind::Item {
+            let s: Setting = self.settings.all[row.index];
+            if s.kind == Kind::Rom || s.kind == Kind::Disk || s.kind == Kind::Text {
+                self.settings.set(row.index, "");
+            }
+        }
+    }
+
+    // Left and right close and open the section around the cursor.
+    fn fold(self: &mut Self, on: bool) -> void {
+        let row: Row = self.row();
+        if row.kind == RowKind::Command || (on && row.kind == RowKind::Item) {
+            return;
+        }
+        let section: i64 = row.kind == RowKind::Section ? row.index : self.settings.all[row.index].section;
+        self.open_section(section, on);
+        let rows: list<Row> = self.rows();
+        var n: i64 = 0;
+        while n < rows.len() {
+            if rows[n].kind == RowKind::Section && rows[n].index == section {
+                self.cursor = n;
+            }
+            n += 1;
+        }
+    }
+
+    pub fn on_event(self: &mut Self, event: InputEvent, view: Rect) -> void {
+        if event.kind == InputKind::None && event.code == 0 {
+            return;
+        }
+        if self.question.active {
+            self.question.on_event(event);
+            self.finish_question();
+            return;
+        }
+        if self.chooser.active {
+            self.chooser_event(event, view);
+            return;
+        }
+        if self.editing {
+            self.edit(event);
+            return;
+        }
+        self.say("");
+        let rows: list<Row> = self.rows();
+        let last: i64 = rows.len() - 1;
+        if event.kind == InputKind::Quit {
+            if self.changed() {
+                self.ask(Question::QuitAnyway, "Quit", format!("Discard the changes to {}?", file_name(self.preset)));
+            } else {
+                self.wish = Wish::Quit;
+            }
+        } else if event.kind == InputKind::Edit {
+            if event.key == Key::Home {
+                self.cursor = 0;
+            } else if event.key == Key::End {
+                self.cursor = last;
+            } else {
+                self.clear_value();
+            }
+        } else if event.kind == InputKind::Menu {
+            if event.key == Key::Up {
+                self.cursor -= self.cursor > 0 ? 1 : 0;
+            } else if event.key == Key::Down {
+                self.cursor += self.cursor < last ? 1 : 0;
+            } else if event.key == Key::Left {
+                self.fold(false);
+            } else if event.key == Key::Right {
+                self.fold(true);
+            } else if event.key == Key::Enter {
+                self.activate();
+            }
+        } else if event.code == 32 {
+            self.activate();
+        } else if event.code == 114 {
+            self.launch();
+        } else if event.code == 120 {
+            if self.running {
+                self.wish = Wish::Stop;
+            } else {
+                self.say("no game is running");
+            }
+        } else if event.code == 111 {
+            self.open_preset(false);
+        } else if event.code == 115 {
+            self.save_preset();
+        } else if event.code == 43 || event.code == 61 {
+            self.adjust(1);
+        } else if event.code == 45 {
+            self.adjust(-1);
+        }
+    }
+
+    // ---- Painting -----------------------------------------------------------
+
+    fn help(self: &Self, row: Row) -> str8 {
+        if row.kind == RowKind::Item {
+            return self.settings.all[row.index].help;
+        }
+        if row.kind == RowKind::Section {
+            return "Enter opens and closes this group.";
+        }
+        return row.index == 0 ? "Start the game with these settings. The launcher stays open."
+            : row.index == 1 ? "Open a preset file (.mla500) with all settings of a game."
+            : "Save all settings here in a preset file (.mla500), named after the disk in DF0.";
+    }
+
+    // The end of a long path says more than its beginning.
+    fn shortened(text: str8, width: i32) -> str8 {
+        if len(text) <= i64(width) || width < 8 {
+            return text;
+        }
+        var from: i64 = len(text) - i64(width) + 3;
+        // Not in the middle of a character.
+        while from < len(text) && byte_at(text, from) >= 128 && byte_at(text, from) < 192 {
+            from += 1;
+        }
+        return format!("...{}", sub(text, from, len(text) - from));
+    }
+
+    fn paint_row(self: &Self, surface: Surface, line: Rect, row: Row, selected: bool) -> void {
+        let back: i32 = selected ? line_color() : own_color();
+        surface.fill(line, Cell { glyph: 32, foreground: own_color(), background: back });
+        surface.text(line, selected ? ">" : " ", own_color(), back);
+        let text: Rect = Rect::new(line.x + 2, line.y, line.width - 2, 1);
+        if row.kind == RowKind::Command {
+            surface.text(text, row.index == 0 && self.running ? "Launch (running)" : command_label(row.index),
+                row.index == 0 ? bold_green() : own_color(), back);
+            return;
+        }
+        if row.kind == RowKind::Section {
+            surface.text(text, self.opened[row.index] ? "[-]" : "[+]", blue(), back);
+            surface.text(Rect::new(text.x + 4, text.y, text.width - 4, 1), self.settings.sections[row.index], own_color(), back);
+            return;
+        }
+        let s: Setting = self.settings.all[row.index];
+        if s.kind == Kind::Toggle {
+            surface.text(Rect::new(text.x + 2, text.y, text.width - 2, 1), "[ ]", blue(), back);
+            if same_text(s.value, "on") {
+                surface.put(text.x + 3, text.y, Cell { glyph: 88, foreground: green(), background: back });
+            }
+        } else if s.kind == Kind::Text || s.kind == Kind::Number {
+            surface.text(Rect::new(text.x + 2, text.y, text.width - 2, 1), ">", own_color(), back);
+        }
+        surface.text(Rect::new(text.x + 6, text.y, text.width - 6, 1), s.label, own_color(), back);
+        let value: Rect = Rect::new(text.x + 32, text.y, text.width - 32, 1);
+        if selected && self.editing {
+            self.typed.paint(surface, value, 0xFFFFFF, 0x000000, true);
+        } else if s.kind == Kind::Rom || s.kind == Kind::Disk {
+            let missing: bool = len(s.value) > 0 && file_exists(s.value) == 0;
+            surface.text(value, len(s.value) == 0 ? "none" : App::shortened(s.value, value.width),
+                len(s.value) == 0 ? dim() : missing ? red() : own_color(), back);
+        } else if len(s.value) == 0 {
+            surface.text(value, "default", dim(), back);
+        } else if s.kind != Kind::Toggle {
+            surface.text(value, s.value, own_color(), back);
+        }
+    }
+
+    // Returns the row below the text.
+    fn paint_text(surface: Surface, area: Rect, text: str8, color: i32) -> i32 {
+        let lines: list<str8> = wrap_words(text, i64(area.width));
+        var n: i32 = 0;
+        while n < area.height && i64(n) < lines.len() {
+            surface.text(row_line(area, n), lines[n], color, own_color());
+            n += 1;
+        }
+        return area.y + n;
+    }
+
+    pub fn paint(self: &mut Self, surface: Surface) -> void {
+        let view: Rect = surface.bounds();
+        surface.fill(view, Cell { glyph: 32, foreground: own_color(), background: own_color() });
+        let width: i32 = view.width;
+        let title: str8 = len(self.preset) == 0 ? "mla500 launcher"
+            : format!("mla500 launcher: {}{}", file_name(self.preset), self.changed() ? " (changed)" : "");
+        surface.text(Rect::new(0, 0, width, 1), title, title_color(), own_color());
+        surface.text(Rect::new(0, 1, width, 1),
+            "j/k/arrows move  h/l close/open  space/enter change  -/+ adjust  delete clear", own_color(), own_color());
+        surface.text(Rect::new(0, 2, width, 1), "r run  x stop  o open preset  s save preset  q quit", own_color(), own_color());
+        let top: i32 = 4;
+        // Below the list: title, three lines of help, three of the command, two for messages.
+        var height: i32 = view.height - top - 9;
+        height = height < 1 ? 1 : height;
+        let rows: list<Row> = self.rows();
+        let count: i64 = rows.len();
+        self.cursor = self.cursor >= count ? count - 1 : self.cursor;
+        self.keep_in_view(count, i64(height));
+        var n: i32 = 0;
+        while n < height && self.scroll + i64(n) < count {
+            let index: i64 = self.scroll + i64(n);
+            let line: Rect = Rect::new(0, top + n, width, 1);
+            if (n == 0 && index > 0 && height > 2) || (n == height - 1 && index < count - 1 && height > 2) {
+                surface.text(line, "  ...", own_color(), own_color());
+            } else {
+                self.paint_row(surface, line, rows[index], index == self.cursor);
+            }
+            n += 1;
+        }
+        let below: i32 = top + height;
+        surface.text(Rect::new(0, below, width, 1), "Documentation", bold(), own_color());
+        App::paint_text(surface, Rect::new(0, below + 1, width, 3), self.help(rows[self.cursor]), own_color());
+        App::paint_text(surface, Rect::new(0, below + 4, width, 3),
+            format!("Command: {}", self.settings.command("mla500")), dim());
+        App::paint_text(surface, Rect::new(0, below + 7, width, 2), self.editing && !self.trouble
+            ? "editing value: type text, Enter saves, Esc cancels" : self.message, self.trouble ? red() : bold_green());
+        self.chooser.paint(surface, view, Theme::dark_blue());
+        self.question.paint(surface, view, Theme::dark_blue());
+    }
+
+    // The first and last line of the list are "..." when there is more.
+    fn keep_in_view(self: &mut Self, count: i64, height: i64) -> void {
+        let edge: i64 = height > 2 ? 1 : 0;
+        if self.cursor < self.scroll + edge {
+            self.scroll = self.cursor - edge;
+        }
+        if self.cursor > self.scroll + height - 1 - edge {
+            self.scroll = self.cursor - height + 1 + edge;
+        }
+        self.scroll = self.scroll > count - height ? count - height : self.scroll;
+        self.scroll = self.scroll < 0 ? 0 : self.scroll;
+    }
+}

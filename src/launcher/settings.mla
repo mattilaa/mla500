@@ -1,0 +1,297 @@
+/// \file settings.mla
+/// \brief The options of mla500 as the launcher shows them, and preset files.
+
+mod std::strbuf;
+mod std::fs;
+mod control::words;
+use std::strbuf::len;
+use std::strbuf::byte_at;
+use std::strbuf::find;
+use std::strbuf::rfind;
+use std::strbuf::sub;
+use std::strbuf::trim;
+use std::strbuf::starts_with;
+use std::fs::read_all_text;
+use std::fs::write_all_text;
+use control::words::*;
+
+/// Device settings take any text: a device can be missing for a while.
+pub enum Kind { Toggle, Number, Choice, Device, Text, Rom, Disk };
+
+pub struct Setting {
+    var section: i64;
+    // Name of the mla500 option, and of the line in a preset.
+    var name: str8;
+    var label: str8;
+    var kind: Kind;
+    // What mla500 does without the option, and the value here. on or off for toggles.
+    var plain: str8;
+    var value: str8;
+    var low: i64;
+    var high: i64;
+    var step: i64;
+    // Separated by tabs.
+    var choices: str8;
+    var help: str8;
+};
+
+impl Setting {
+    pub fn accepts(self: &Self, value: str8) -> bool {
+        if self.kind == Kind::Number {
+            return whole_number(value, self.low, self.high) >= self.low;
+        }
+        if self.kind == Kind::Choice || self.kind == Kind::Toggle {
+            return self.choice_index(value) >= 0;
+        }
+        return self.kind != Kind::Device || len(value) > 0;
+    }
+
+    pub fn choice_index(self: &Self, value: str8) -> i64 {
+        var n: i64 = 0;
+        while len(part(self.choices, n, 9)) > 0 {
+            if same_text(part(self.choices, n, 9), value) {
+                return n;
+            }
+            n += 1;
+        }
+        return -1;
+    }
+
+    /// @brief The value `steps` further on. Choices start again after the last one.
+    pub fn moved(self: &Self, steps: i64) -> str8 {
+        if self.kind == Kind::Number {
+            let value: i64 = whole_number(self.value, self.low, self.high) + steps * self.step;
+            return format!("{}", value < self.low ? self.low : value > self.high ? self.high : value);
+        }
+        var count: i64 = 0;
+        while len(part(self.choices, count, 9)) > 0 {
+            count += 1;
+        }
+        if count == 0 {
+            return self.value;
+        }
+        let at: i64 = self.choice_index(self.value);
+        return part(self.choices, at < 0 ? 0 : (at + steps + count) % count, 9);
+    }
+}
+
+/// @brief The last part of a path.
+pub fn file_name(path: str8) -> str8 {
+    let slash: i64 = rfind(path, "/");
+    return sub(path, slash + 1, len(path) - slash - 1);
+}
+
+/// @brief The folder of a file, or "" without one.
+pub fn folder_of(path: str8) -> str8 {
+    let slash: i64 = rfind(path, "/");
+    return slash < 0 ? "" : slash == 0 ? "/" : sub(path, 0, slash);
+}
+
+pub struct Settings {
+    var all: list<Setting>;
+    var sections: list<str8>;
+};
+
+impl Settings {
+    // The compiler does not assign to an element of a field.
+    fn put(self: &mut Self, index: i64, s: Setting) -> void {
+        var all: list<Setting> = std::copy(self.all);
+        all[index] = s;
+        self.all = all;
+    }
+
+    fn add(self: &mut Self, name: str8, label: str8, kind: Kind, plain: str8, value: str8, help: str8) -> void {
+        self.all.push(Setting { section: self.sections.len() - 1, name: name, label: label, kind: kind,
+            plain: plain, value: value, low: 0, high: 100, step: 5,
+            choices: kind == Kind::Toggle ? "off\ton" : "", help: help });
+    }
+
+    fn number(self: &mut Self, name: str8, label: str8, low: i64, high: i64, step: i64,
+              plain: str8, value: str8, help: str8) -> void {
+        self.add(name, label, Kind::Number, plain, value, help);
+        var s: Setting = self.all[self.all.len() - 1];
+        s.low = low;
+        s.high = high;
+        s.step = step;
+        self.put(self.all.len() - 1, s);
+    }
+
+    fn choice(self: &mut Self, name: str8, label: str8, kind: Kind, choices: str8,
+              plain: str8, value: str8, help: str8) -> void {
+        self.add(name, label, kind, plain, value, help);
+        var s: Setting = self.all[self.all.len() - 1];
+        s.choices = choices;
+        self.put(self.all.len() - 1, s);
+    }
+
+    /// @brief All settings with the launcher's defaults. `devices`: names of the sound
+    /// outputs, separated by tabs.
+    pub fn new(devices: str8) -> Settings {
+        var s: Settings { all: [], sections: [] };
+        let more: str8 = len(devices) > 0 ? format!("\t{}", devices) : "";
+        s.sections.push("Game");
+        s.add("rom", "Kickstart ROM", Kind::Rom, "", "", "Kickstart ROM image, 256 KB or 512 KB. Most games of the A500 want Kickstart 1.3. Enter chooses a file.");
+        s.add("df0", "Disk in DF0", Kind::Disk, "", "", "Disk in the built-in floppy drive, an 880 KB ADF image. Enter chooses a file, Delete takes the disk out. While the game runs, change disks with: mla500cli insert df0 FILE");
+        s.add("df1", "Disk in DF1", Kind::Disk, "", "", "Connects an external drive with this disk in it. Enter chooses a file, Delete takes the disk out.");
+        s.add("df2", "Disk in DF2", Kind::Disk, "", "", "Connects an external drive with this disk in it. Enter chooses a file, Delete takes the disk out.");
+        s.add("df3", "Disk in DF3", Kind::Disk, "", "", "Connects an external drive with this disk in it. Enter chooses a file, Delete takes the disk out.");
+        s.number("drives", "Connected drives", 1, 4, 1, "1", "1", "Number of connected floppy drives, also empty ones. Drives with a disk above are always connected.");
+        s.sections.push("Picture");
+        s.choice("filter", "Filter", Kind::Choice, "smooth\tcrt\tsharp\traw", "crt", "smooth", "smooth: rounded edges. crt: a tube TV, adjusted under Tube TV. sharp: exact pixels in the right shape. raw: plain pixels.");
+        s.choice("sync", "Frames a second", Kind::Choice, "50\t60", "50", "50", "50: the original speed of a PAL Amiga. In full screen the display switches to 50 Hz if it can. 60: like a US machine, 20% faster and perfectly even on 60 and 120 Hz displays.");
+        s.add("fullscreen", "Full screen", Kind::Toggle, "off", "off", "Start in full screen. Left Cmd+F changes it while the game runs.");
+        s.choice("blend", "Mix frames", Kind::Choice, "auto\ton\toff", "auto", "auto", "Mix neighbouring frames when the display rate does not fit. auto: only on displays below 100 Hz.");
+        s.number("brightness", "Brightness", 50, 200, 5, "100", "100", "Brightness of any filter, 50 to 200.");
+        s.sections.push("Sound");
+        s.number("audio-buffer", "Audio buffer", 16, 2048, 16, "64", "32", "Core Audio HAL buffer in frames, 16 to 2048. Smaller means less delay. Use a larger one if the sound crackles.");
+        s.number("volume", "Volume", 0, 100, 5, "100", "100", "Sound volume, 0 to 100.");
+        s.number("stereo", "Stereo separation", 0, 100, 5, "70", "70", "Separation of left and right: 100 as on an A500, 0 mono.");
+        s.number("drive-sound", "Floppy drive sound", 0, 100, 5, "50", "50", "Sound of the floppy drives, 0 to 100. 0 turns it off.");
+        s.choice("audio-device", "Sound output", Kind::Device, format!("system{}", more), "system", "system", "system follows the output chosen in macOS.");
+        s.choice("audio-copy", "Second sound output", Kind::Device, format!("off{}", more), "off", "off", "Plays the same sound on another output too, for example BlackHole to record it.");
+        s.add("no-sound", "No sound", Kind::Toggle, "off", "off", "Do not open the sound output at all.");
+        s.sections.push("Machine");
+        s.number("cpu-speed", "CPU speed", 1, 8, 1, "1", "1", "Times faster than an A500 the processor and the blitter are, 1 to 8. For games that were too much for an A500.");
+        s.add("no-slow-ram", "Only 512 KB memory", Kind::Toggle, "off", "off", "Leave out the 512 KB memory expansion (A501), which many games need.");
+        s.add("true-pitch", "Keep pitch at 60", Kind::Toggle, "off", "off", "With 60 frames a second, keep the pitch of the sound. Long samples get cut short.");
+        s.add("arrows", "Arrow keys as joystick", Kind::Toggle, "off", "off", "Use the arrow keys as a joystick, with right Alt or right Ctrl to fire. Left Cmd+J or mla500cli arrows on changes it while the game runs.");
+        s.number("mouse-speed", "Mouse speed", 10, 400, 10, "100", "100", "Mouse speed, 10 to 400.");
+        s.sections.push("Tube TV");
+        s.number("scanlines", "Scanlines", 0, 100, 5, "60", "60", "crt filter: dark gaps between lines, 0 to 100.");
+        s.number("curvature", "Curvature", 0, 100, 5, "30", "30", "crt filter: bulge of the glass, 0 to 100.");
+        s.number("mask", "Mask", 0, 100, 5, "25", "25", "crt filter: strength of the colour stripes, 0 to 100.");
+        s.number("glow", "Glow", 0, 100, 5, "25", "25", "crt filter: light around bright areas, 0 to 100.");
+        s.number("softness", "Softness", 0, 100, 5, "35", "35", "crt filter: sideways blur, 0 to 100.");
+        s.number("vignette", "Vignette", 0, 100, 5, "25", "25", "crt filter: darker corners, 0 to 100.");
+        s.sections.push("Development");
+        s.add("demo", "Built-in demo", Kind::Toggle, "off", "off", "Run the built-in scrolling demo instead of a ROM.");
+        s.add("stats", "Statistics", Kind::Toggle, "off", "off", "Write the frame rate to the log every second. The launcher shows the newest line.");
+        s.add("headless", "No window", Kind::Toggle, "off", "off", "Run without a window, controlled by mla500cli.");
+        s.add("socket", "Socket", Kind::Text, "", "", "Where to listen for mla500cli, or none. Empty: the usual place.");
+        s.add("screenshot", "Screenshot file", Kind::Text, "", "", "Write a PNG file instead of opening a window.");
+        s.number("frames", "Screenshot after", 1, 1000000, 50, "100", "100", "Frames to run before the screenshot.");
+        s.number("height", "Screenshot height", 288, 4320, 288, "1152", "1152", "Height of the screenshot in pixels, 288 to 4320.");
+        s.number("trace", "Trace instructions", 0, 1000000, 100, "0", "0", "Write this many instructions to the log instead of opening a window.");
+        return s;
+    }
+
+    /// @brief The same settings with the launcher's defaults.
+    pub fn defaults(self: &Self) -> Settings {
+        let outputs: str8 = self.all[self.index_of("audio-device")].choices;
+        // Without the word system.
+        return Settings::new(len(outputs) > 7 ? sub(outputs, 7, len(outputs) - 7) : "");
+    }
+
+    pub fn index_of(self: &Self, name: str8) -> i64 {
+        var n: i64 = 0;
+        while n < self.all.len() {
+            if same_text(self.all[n].name, name) {
+                return n;
+            }
+            n += 1;
+        }
+        return -1;
+    }
+
+    pub fn get(self: &Self, name: str8) -> str8 {
+        let n: i64 = self.index_of(name);
+        return n < 0 ? "" : self.all[n].value;
+    }
+
+    /// @brief Returns false and changes nothing if the value is not possible.
+    pub fn set(self: &mut Self, index: i64, value: str8) -> bool {
+        if index < 0 || index >= self.all.len() {
+            return false;
+        }
+        var s: Setting = self.all[index];
+        if !s.accepts(value) {
+            return false;
+        }
+        s.value = value;
+        self.put(index, s);
+        return true;
+    }
+
+    /// @brief Arguments for mla500: only what differs from its own defaults.
+    pub fn arguments(self: &Self) -> list<str8> {
+        var out: list<str8> = [];
+        var n: i64 = 0;
+        while n < self.all.len() {
+            let s: Setting = self.all[n];
+            if !same_text(s.value, s.plain) {
+                out.push(format!("--{}", s.name));
+                if s.kind != Kind::Toggle {
+                    out.push(s.value);
+                }
+            }
+            n += 1;
+        }
+        return out;
+    }
+
+    /// @brief The same as a shell command.
+    pub fn command(self: &Self, program: str8) -> str8 {
+        var text: str8 = quoted(program);
+        let words: list<str8> = self.arguments();
+        var n: i64 = 0;
+        while n < words.len() {
+            text = format!("{} {}", text, quoted(words[n]));
+            n += 1;
+        }
+        return text;
+    }
+
+    /// @brief Text of a preset file. It has every setting, so later defaults do not change it.
+    pub fn to_text(self: &Self) -> str8 {
+        var text: str8 = "# mla500 preset\n";
+        var n: i64 = 0;
+        while n < self.all.len() {
+            text = format!("{}{}={}\n", text, self.all[n].name, self.all[n].value);
+            n += 1;
+        }
+        return text;
+    }
+
+    /// @brief Take the settings of a preset over the values here. Returns the first problem
+    /// or "": a wrong line does not stop the others.
+    pub fn from_text(self: &mut Self, text: str8) -> str8 {
+        var problem: str8 = "";
+        var known: i64 = 0;
+        var lines: i64 = 1;
+        var at: i64 = find(text, "\n");
+        var rest: str8 = text;
+        while len(rest) > 0 {
+            at = find(rest, "\n");
+            let line: str8 = trim(at < 0 ? rest : sub(rest, 0, at));
+            rest = at < 0 ? "" : sub(rest, at + 1, len(rest) - at - 1);
+            let mark: i64 = find(line, "=");
+            if len(line) > 0 && starts_with(line, "#") == 0 {
+                let name: str8 = mark < 0 ? line : trim(sub(line, 0, mark));
+                let value: str8 = mark < 0 ? "" : trim(sub(line, mark + 1, len(line) - mark - 1));
+                let index: i64 = self.index_of(name);
+                known += index >= 0 ? 1 : 0;
+                if !self.set(index, value) && len(problem) == 0 {
+                    problem = index < 0 ? format!("line {}: unknown setting {}", lines, name)
+                        : format!("line {}: {} cannot be \"{}\"", lines, name, value);
+                }
+            }
+            lines += 1;
+        }
+        return known == 0 ? "not an mla500 preset" : problem;
+    }
+}
+
+/// @brief A word for the shell, in quotes if it needs them.
+pub fn quoted(text: str8) -> str8 {
+    var safe: bool = len(text) > 0;
+    var out: str8 = "";
+    var k: i64 = 0;
+    while k < len(text) {
+        let c: i32 = byte_at(text, k);
+        let plain: bool = (c >= 45 && c <= 58) || (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95;
+        safe = safe && plain;
+        out = c == 39 ? format!("{}'\\''", out) : format!("{}{}", out, sub(text, k, 1));
+        k += 1;
+    }
+    return safe ? text : format!("'{}'", out);
+}

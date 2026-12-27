@@ -372,11 +372,14 @@ impl Screen {
         }
     }
 
+    /// @brief Use the arrow keys as a joystick or as keys.
+    pub fn set_arrows(self: &mut Self, on: bool) -> void {
+        self.look.arrows = on;
+        self.key_stick = on ? self.key_stick : 0u32;
+    }
+
     // Joystick bit of a key when the arrow keys act as a joystick, or 0.
-    fn stick_key(self: &Self, scancode: u32) -> u32 {
-        if !self.look.arrows {
-            return 0u32;
-        }
+    fn stick_key(scancode: u32) -> u32 {
         switch scancode {
             case 82u32: { return 1u32; }
             case 81u32: { return 2u32; }
@@ -395,8 +398,7 @@ impl Screen {
             case 0x74u32: { self.look.filter = (self.look.filter + 1) % 4; }
             case 0x67u32: { self.capture_mouse(!self.captured); }
             case 0x6Au32: {
-                self.look.arrows = !self.look.arrows;
-                self.key_stick = 0u32;
+                self.set_arrows(!self.look.arrows);
             }
             case 0x72u32: { self.reset_wanted = true; }
             default: { return; }
@@ -427,11 +429,13 @@ impl Screen {
             self.send_key(&mut input, 0x62, (modifiers & 0x2000u32) != 0u32);
             return;
         }
-        let stick: u32 = self.stick_key(scancode);
-        if stick != 0u32 {
-            self.key_stick = down ? self.key_stick | stick : self.key_stick & ~stick;
+        let stick: u32 = Screen::stick_key(scancode);
+        if down && self.look.arrows && stick != 0u32 {
+            self.key_stick = self.key_stick | stick;
             return;
         }
+        // Release both: the use of the arrow keys may have changed while this one was down.
+        self.key_stick = down ? self.key_stick : self.key_stick & ~stick;
         self.send_key(&mut input, Keys::amiga(scancode), down);
     }
 

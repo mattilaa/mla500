@@ -1,0 +1,153 @@
+/// \file launcher_tests.mla
+/// \brief Settings, commands, preset files, keys and dialogs of the launcher.
+///
+/// Uses assert! because mlang 0.4.8 mixes up the reset functions of std::testing and std::esc.
+
+mod std::strbuf;
+mod control::words;
+mod std::fs;
+mod tui::geometry;
+mod tui::input;
+mod launcher::settings;
+mod launcher::app;
+use std::strbuf::len;
+use std::strbuf::byte_at;
+use control::words::*;
+use std::fs::cwd;
+use std::fs::mkdir_p;
+use std::fs::file_exists;
+use std::fs::remove_tree;
+use tui::geometry::Rect;
+use tui::input::InputDecoder;
+use launcher::settings::*;
+use launcher::app::App;
+use launcher::app::Wish;
+
+fn put(s: &mut Settings, name: str8, value: str8) -> bool {
+    return s.set(s.index_of(name), value);
+}
+
+#[test]
+fn test_defaults() -> void {
+    let s: Settings = Settings::new("");
+    assert!(same_text(s.command("mla500"), "mla500 --filter smooth --audio-buffer 32"));
+}
+
+#[test]
+fn test_command() -> void {
+    var s: Settings = Settings::new("BlackHole 2ch\tSpeakers");
+    assert!(put(&mut s, "rom", "/roms/kick 1.3.rom"));
+    assert!(put(&mut s, "df0", "/adfs/it's.adf"));
+    assert!(put(&mut s, "filter", "crt"));
+    assert!(put(&mut s, "fullscreen", "on"));
+    assert!(put(&mut s, "audio-copy", "BlackHole 2ch"));
+    assert!(same_text(s.command("mla500"),
+        "mla500 --rom '/roms/kick 1.3.rom' --df0 '/adfs/it'\\''s.adf' --fullscreen --audio-buffer 32 --audio-copy 'BlackHole 2ch'"));
+}
+
+#[test]
+fn test_values() -> void {
+    var s: Settings = Settings::new("A\tB");
+    assert!(!put(&mut s, "sync", "55"));
+    assert!(!put(&mut s, "volume", "101"));
+    assert!(!put(&mut s, "volume", ""));
+    assert!(!put(&mut s, "fullscreen", "yes"));
+    assert!(!put(&mut s, "nothing", "1"));
+    assert!(same_text(s.get("volume"), "100"));
+    assert!(same_text(s.all[s.index_of("volume")].moved(1), "100"));
+    assert!(same_text(s.all[s.index_of("volume")].moved(-1), "95"));
+    assert!(same_text(s.all[s.index_of("filter")].moved(-1), "raw"));
+    assert!(same_text(s.all[s.index_of("audio-device")].moved(2), "B"));
+    // A device that is not there now stays in the preset.
+    assert!(put(&mut s, "audio-device", "USB"));
+    assert!(same_text(s.all[s.index_of("audio-device")].moved(1), "system"));
+}
+
+#[test]
+fn test_preset_round_trip() -> void {
+    var s: Settings = Settings::new("");
+    put(&mut s, "df1", "/a = b/disk 2.adf");
+    put(&mut s, "cpu-speed", "4");
+    put(&mut s, "arrows", "on");
+    var t: Settings = Settings::new("");
+    assert!(same_text(t.from_text(s.to_text()), ""));
+    assert!(same_text(t.to_text(), s.to_text()));
+    assert!(same_text(t.get("df1"), "/a = b/disk 2.adf"));
+}
+
+#[test]
+fn test_preset_problems() -> void {
+    var s: Settings = Settings::new("");
+    assert!(same_text(s.from_text("# comment\n\nsync = 60\r\nsync=70\nwarp=9\nvolume=20"), "line 4: sync cannot be \"70\""));
+    assert!(same_text(s.get("sync"), "60"));
+    assert!(same_text(s.get("volume"), "20"));
+    assert!(same_text(s.from_text("warp=9"), "not an mla500 preset"));
+    assert!(same_text(s.from_text(""), "not an mla500 preset"));
+}
+
+#[test]
+fn test_paths() -> void {
+    assert!(same_text(file_name("/a/b.adf"), "b.adf"));
+    assert!(same_text(file_name("b.adf"), "b.adf"));
+    assert!(same_text(folder_of("/a/b.adf"), "/a"));
+    assert!(same_text(folder_of("/b.adf"), "/"));
+    assert!(same_text(folder_of("b.adf"), ""));
+}
+
+// Types text into the menu. A tilde stands for Tab and ^ for Ctrl+U.
+fn keys(app: &mut App, text: str8) -> void {
+    var input: InputDecoder = InputDecoder::new();
+    let view: Rect = Rect::new(0, 0, 100, 40);
+    var k: i64 = 0;
+    while k < len(text) {
+        let c: i32 = byte_at(text, k);
+        app.on_event(input.feed(c == 126 ? 9 : c == 94 ? 21 : c), view);
+        var n: i64 = 0;
+        while n < 12 {
+            app.tick();
+            n += 1;
+        }
+        k += 1;
+    }
+}
+
+#[test]
+fn test_menu_keys() -> void {
+    var app: App = App::new("", "mla500");
+    keys(&mut app, "r");
+    assert!(app.trouble);
+    assert!(app.wish == Wish::Nothing);
+    app.go_to("cpu-speed");
+    keys(&mut app, "++-");
+    assert!(same_text(app.settings.get("cpu-speed"), "2"));
+    app.go_to("volume");
+    keys(&mut app, "\n^130\n");
+    assert!(app.trouble && app.editing);
+    keys(&mut app, "^30\n");
+    assert!(same_text(app.settings.get("volume"), "30"));
+    app.go_to("demo");
+    keys(&mut app, " r");
+    assert!(app.wish == Wish::Launch);
+}
+
+#[test]
+fn test_save_and_open_dialogs() -> void {
+    let folder: str8 = format!("{}/launcher presets", cwd());
+    remove_tree(folder);
+    mkdir_p(folder);
+    var app: App = App::new("", "mla500");
+    app.settings.set(app.settings.index_of("sync"), "60");
+    // A folder typed by hand survives Tab through the lists to the OK button.
+    keys(&mut app, format!("s^{}/my game~~~ ", folder));
+    let path: str8 = format!("{}/my game.mla500", folder);
+    assert!(file_exists(path) == 1);
+    assert!(same_text(app.preset, path));
+    assert!(!app.changed());
+    app.settings.set(app.settings.index_of("sync"), "50");
+    assert!(app.changed());
+    // Discard the change, then open the only preset in the folder.
+    keys(&mut app, "o\n\n");
+    assert!(same_text(app.settings.get("sync"), "60"));
+    assert!(!app.changed());
+    remove_tree(folder);
+}

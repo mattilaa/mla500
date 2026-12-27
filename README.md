@@ -56,6 +56,31 @@ build/mla500cli insert df0 adfs/disk2.adf
 `--df1` to `--df3` connect external drives with a disk, and `--drives 2` connects an empty one. An
 ADF file dropped on the window goes into DF0.
 
+### Launcher
+
+`build/mla500launcher` is a menu in the terminal with all these options. It starts `mla500` and
+stays open. By default it uses the `smooth` filter and a 32 frame audio buffer.
+
+```sh
+build/mla500launcher
+build/mla500launcher --preset adfs/game.mla500
+```
+
+| Keys | Action |
+| --- | --- |
+| j, k, arrows | move |
+| h, l | close and open a group |
+| Space, Enter | change the value, choose a file or open a dialog |
+| -, + | step through values |
+| Delete | take the disk out, clear the value |
+| r, x | run the game, stop it |
+| o, s | open or save a preset |
+| q | quit; a running game goes on |
+
+A preset (`.mla500`) is a text file with all settings of a game. The launcher suggests the name and
+folder of the disk in DF0, and Git ignores these files. In the dialogs, Tab moves between the path,
+the folders, the files and the OK and Cancel buttons. `mla500cli` works with the running game as usual.
+
 ### Keys, mouse and joystick
 
 Click in the window to use the mouse, which is in port 1. A game controller is the joystick in
@@ -66,7 +91,7 @@ port 2. These combinations with the **left** Command key are for the emulator:
 | Cmd-F | full screen |
 | Cmd-T | next filter |
 | Cmd-G | release or capture the mouse |
-| Cmd-J | use the arrow keys as the joystick, with right Alt or right Ctrl to fire (also `--arrows`) |
+| Cmd-J | use the arrow keys as the joystick, with right Alt or right Ctrl to fire (also `--arrows`, and `mla500cli arrows on`) |
 | Cmd-R | reset |
 
 Right Command is the right Amiga key, F11 the left Amiga key and F12 is Help. Other keys are in
@@ -184,6 +209,7 @@ builds and tests every pull request and `main`.
 - `src/audio/`: the four-channel processor and the sound output
 - `src/control/`: commands, and the socket between the two programs
 - `src/main.mla`, `src/emulator.mla`: `mla500` options and main loop; `src/cli.mla`: `mla500cli`
+- `src/launcher.mla`, `src/launcher/`: `mla500launcher`; its dialogs come from mlang's `tui` module
 - `src/demo.mla`: the built-in demo
 - `tests/`: unit tests, vector runner and benchmark
 - `subprojects/`: downloaded dependencies (not committed)
