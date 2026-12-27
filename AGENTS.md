@@ -1,0 +1,16 @@
+# mla500 development
+
+Amiga 500 emulator for macOS on Apple Silicon, written in mlang and built with CMake. See
+[README.md](README.md) for build, run and test commands and the source layout.
+
+- Use the [mla500-commit skill](.agents/skills/mla500-commit/SKILL.md) for every commit: a
+  concise subject, then a bulleted list of the changes. Never mention Claude or any other AI
+  assistant in commit messages or pull requests, including `Co-Authored-By` trailers.
+- Build with the mlang release pinned in `subprojects/CMakeLists.txt`, not one from `PATH`.
+- Run the full `ctest` suite after changing the CPU or bus. Do not skip or excuse vector
+  cases without documenting why.
+- Keep 68000 bus accesses in hardware order, through the `Cpu` access methods: cycle counts
+  and custom chip timing depend on it.
+- Put frequently called helpers in `impl` blocks. mlang 0.4.8 gives every free `fn` an
+  exception frame (`malloc` and `setjmp`), which made the emulator about ten times slower.
+- Never commit Kickstart ROMs or other copyrighted Amiga software.
