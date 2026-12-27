@@ -30,7 +30,7 @@ fn print_state(cpu: &Cpu) -> void {
 
 fn main(argc: i32, args: list<str8>) -> i32 {
     static_assert!(macos!() && aarch64!());
-    var ap: ArgParser = ArgParser::new("mla500", "Amiga 500 emulator (CPU and memory map only so far).");
+    var ap: ArgParser = ArgParser::new("mla500", "Amiga 500 emulator (no display, sound or disk yet).");
     ap.option("rom", "", "Kickstart ROM image, 256 KB or 512 KB", "");
     ap.option("trace", "", "Execute this many instructions, printing the state before each", "0");
     ap.flag("slow-ram", "", "Fit 512 KB of slow RAM at C00000");

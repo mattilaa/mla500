@@ -91,7 +91,7 @@ fn test_interrupt_respects_mask_and_returns() -> void {
     // move #$2300,sr; nop; nop
     var c: Cpu = machine([0x46FC, 0x2300, 0x4E71, 0x4E71]);
     c.bus.poke16(0x2000u32 + 28u32 * 16u32, 0x4E73u32);
-    c.ipl = 4u32;
+    c.bus.custom.ipl = 4u32;
     c.step();
     same(0x1004u32, next_pc(&c));
     expect_eq_i64(44, c.step());
@@ -99,11 +99,11 @@ fn test_interrupt_respects_mask_and_returns() -> void {
     same(0x2400u32, c.sr);
     same(0x2300u32, c.bus.peek16(0x7FFAu32));
     same(0x1004u32, c.bus.peek16(0x7FFEu32));
-    c.ipl = 0u32;
+    c.bus.custom.ipl = 0u32;
     c.step();
     same(0x1004u32, next_pc(&c));
     same(0x2300u32, c.sr);
-    c.ipl = 3u32;
+    c.bus.custom.ipl = 3u32;
     c.step();
     same(0x1006u32, next_pc(&c));
 }
@@ -111,7 +111,7 @@ fn test_interrupt_respects_mask_and_returns() -> void {
 #[test]
 fn test_level_seven_is_taken_once_per_edge() -> void {
     var c: Cpu = machine([0x4E71, 0x4E71]);
-    c.ipl = 7u32;
+    c.bus.custom.ipl = 7u32;
     c.step();
     same(0x2000u32 + 31u32 * 16u32, next_pc(&c));
     c.step();
@@ -126,7 +126,7 @@ fn test_stop_waits_for_an_interrupt() -> void {
     expect_true(c.stopped);
     expect_eq_i64(4, c.step());
     expect_true(c.stopped);
-    c.ipl = 2u32;
+    c.bus.custom.ipl = 2u32;
     c.step();
     expect_false(c.stopped);
     same(0x2000u32 + 26u32 * 16u32, next_pc(&c));

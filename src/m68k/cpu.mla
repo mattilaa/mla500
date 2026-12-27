@@ -38,8 +38,6 @@ pub struct Cpu {
     var halted: bool;
     // True when the instruction was aborted, which suppresses its trace exception.
     var aborted: bool;
-    // Interrupt level on the IPL pins (0-7), set by the machine.
-    var ipl: u32;
     var ipl_seen: u32;
 };
 
@@ -315,14 +313,18 @@ impl Cpu {
         }
     }
 
-    /// @brief Hardware reset: load SSP and PC from the vectors at 0.
+    /// @brief Hardware reset of the CPU and the devices.
     pub fn reset(self: &mut Self) -> void {
         self.bus.reset_devices();
+        self.boot();
+    }
+
+    /// @brief Reset the CPU only: load SSP and PC from the vectors at 0.
+    pub fn boot(self: &mut Self) -> void {
         self.fault = false;
         self.stopped = false;
         self.halted = false;
         self.aborted = false;
-        self.ipl = 0u32;
         self.ipl_seen = 0u32;
         self.set_sr(0x2700u32);
         self.idle(14u32);
@@ -350,7 +352,7 @@ impl Cpu {
 
     /// @brief Take a pending interrupt if the mask allows it. Level 7 is edge-triggered.
     pub fn poll_interrupt(self: &mut Self) -> bool {
-        let level: u32 = self.ipl & 7u32;
+        let level: u32 = self.bus.ipl();
         let edge: bool = level == 7u32 && self.ipl_seen != 7u32;
         self.ipl_seen = level;
         if !edge && level <= ((self.sr >> 8) & 7u32) {
@@ -367,7 +369,8 @@ impl Cpu {
         self.r[15] = sp - 6u32;
         self.write16(sp - 2u32, resume);
         // Interrupt acknowledge. The A500 always answers with an autovector.
-        self.idle(8u32);
+        let acknowledge: u32 = self.bus.flat ? 4u32 : self.bus.e_clock_cycles();
+        self.idle(acknowledge + 4u32);
         self.write16(sp - 6u32, old);
         self.write16(sp - 4u32, resume >> 16);
         self.vector_jump(24u32 + level);
