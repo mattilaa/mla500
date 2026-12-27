@@ -1,9 +1,14 @@
 # mla500
 Amiga 500 emulator made in Mla(ng)
 
-For macOS on Apple Silicon. It currently has the A500 memory map and a complete
-68000 interpreter. There is no display, sound, disk or custom chip emulation yet, so it
-cannot run Amiga software.
+For macOS on Apple Silicon. Implemented so far:
+
+- complete 68000 interpreter with cycle and bus timing
+- A500 memory map with chip RAM, optional slow RAM and Kickstart ROM
+- both CIAs: timers, event counters and interrupts
+- interrupt controller, PAL raster beam, and CPU waits for refresh and bitplane DMA
+
+There is no display, sound, disk or input yet, so it cannot run Amiga software.
 
 ## Build
 
@@ -33,7 +38,7 @@ adds 512 KB at `C00000`. Kickstart is copyrighted and not included: supply your 
 
 ```sh
 ctest --test-dir build --output-on-failure -j 12     # everything
-ctest --test-dir build -L unit                       # memory map and CPU unit tests
+ctest --test-dir build -L unit                       # unit tests
 build/m68k_vectors subprojects/m68000-tests/v1/ADD.w.json.bin 5
 build/cpu_bench                                      # speed relative to an A500
 ```
@@ -45,7 +50,7 @@ builds and tests every pull request and `main`.
 
 ## Layout
 
-- `src/amiga/`: bus and memory map; register stubs for the CIAs and custom chips
+- `src/amiga/`: bus, memory map and master clock; CIAs; custom chips
 - `src/m68k/`: 68000 state and exceptions, addressing modes, arithmetic, decoding
 - `tests/`: unit tests, vector runner and benchmark
 - `subprojects/`: downloaded dependencies (not committed)

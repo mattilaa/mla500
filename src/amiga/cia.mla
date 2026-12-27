@@ -1,8 +1,24 @@
 /// \file cia.mla
-/// \brief 8520 CIA register stub: registers are latched; timers do not run yet.
+/// \brief 8520 CIA: ports, two interval timers, the 24-bit event counter and interrupts.
+///
+/// Timers count E clock ticks (a tenth of the CPU clock). They are advanced in bulk, one
+/// underflow at a time, so idle timers cost nothing. Not modelled: the one or two ticks of
+/// start-up delay, timer output on port B, the CNT and FLG pins and the serial port, whose
+/// data register is only latched.
 
 pub struct Cia {
     var regs: fixedarray<u8, 16>;
+    var timer_a: u32;
+    var timer_b: u32;
+    var latch_a: u32;
+    var latch_b: u32;
+    var icr: u32;
+    var icr_mask: u32;
+    var tod: u32;
+    var tod_alarm: u32;
+    var tod_latch: u32;
+    var tod_latched: bool;
+    var tod_running: bool;
 };
 
 impl Cia {
@@ -12,6 +28,22 @@ impl Cia {
             self.regs[k] = 0u8;
             k += 1;
         }
+        self.timer_a = 0xFFFFu32;
+        self.timer_b = 0xFFFFu32;
+        self.latch_a = 0xFFFFu32;
+        self.latch_b = 0xFFFFu32;
+        self.icr = 0u32;
+        self.icr_mask = 0u32;
+        self.tod = 0u32;
+        self.tod_alarm = 0u32;
+        self.tod_latch = 0u32;
+        self.tod_latched = false;
+        self.tod_running = false;
+    }
+
+    /// @brief Level of the interrupt output.
+    pub fn irq(self: &Self) -> bool {
+        return (self.icr & self.icr_mask) != 0u32;
     }
 
     /// @brief Port A or B (0 or 1) as seen on the pins: input bits are pulled high.
@@ -21,14 +53,204 @@ impl Cia {
         return (data & direction) | (~direction & 255u32);
     }
 
-    pub fn read(self: &Self, reg: i64) -> u32 {
-        if reg < 2 {
-            return self.port(reg);
-        }
-        return u32(self.regs[reg & 15]);
+    // ---- timers ----
+
+    fn a_counts_clock(self: &Self) -> bool {
+        return (self.regs[14] & 0x21u8) == 0x01u8;
     }
 
-    pub fn write(self: &mut Self, reg: i64, value: u32) -> void {
-        self.regs[reg & 15] = u8(value & 255u32);
+    fn b_counts_clock(self: &Self) -> bool {
+        return (self.regs[15] & 0x61u8) == 0x01u8;
+    }
+
+    fn b_counts_a(self: &Self) -> bool {
+        return (self.regs[15] & 0x41u8) == 0x41u8;
+    }
+
+    fn underflow_a(self: &mut Self) -> void {
+        self.timer_a = self.latch_a;
+        self.icr = self.icr | 1u32;
+        if (self.regs[14] & 8u8) != 0u8 {
+            self.regs[14] = self.regs[14] & 0xFEu8;
+        }
+        if self.b_counts_a() {
+            if self.timer_b == 0u32 {
+                self.underflow_b();
+            } else {
+                self.timer_b -= 1u32;
+            }
+        }
+    }
+
+    fn underflow_b(self: &mut Self) -> void {
+        self.timer_b = self.latch_b;
+        self.icr = self.icr | 2u32;
+        if (self.regs[15] & 8u8) != 0u8 {
+            self.regs[15] = self.regs[15] & 0xFEu8;
+        }
+    }
+
+    /// @brief E clock ticks until a running timer underflows, or 65536 if none will.
+    pub fn ticks_to_underflow(self: &Self) -> u32 {
+        var ticks: u32 = 65536u32;
+        if self.a_counts_clock() {
+            ticks = self.timer_a + 1u32;
+        }
+        if self.b_counts_clock() && self.timer_b + 1u32 < ticks {
+            ticks = self.timer_b + 1u32;
+        }
+        return ticks;
+    }
+
+    /// @brief Run both timers for `ticks` E clocks. A timer's period is its latch plus one.
+    pub fn advance(self: &mut Self, ticks: u32) -> void {
+        var left: u32 = ticks;
+        while left > 0u32 {
+            let run_a: bool = self.a_counts_clock();
+            let run_b: bool = self.b_counts_clock();
+            if !run_a && !run_b {
+                return;
+            }
+            let next: u32 = self.ticks_to_underflow();
+            let part: u32 = next < left ? next : left;
+            left -= part;
+            // B first: if both underflow at once, A's reload must not affect B's count.
+            if run_b {
+                if part > self.timer_b {
+                    self.underflow_b();
+                } else {
+                    self.timer_b -= part;
+                }
+            }
+            if run_a {
+                if part > self.timer_a {
+                    self.underflow_a();
+                } else {
+                    self.timer_a -= part;
+                }
+            }
+        }
+    }
+
+    // ---- event counter ----
+
+    /// @brief One pulse on the TOD pin: vertical sync for CIA-A, horizontal for CIA-B.
+    pub fn tod_pulse(self: &mut Self) -> void {
+        if !self.tod_running {
+            return;
+        }
+        self.tod = (self.tod + 1u32) & 0xFFFFFFu32;
+        if self.tod == self.tod_alarm {
+            self.icr = self.icr | 4u32;
+        }
+    }
+
+    fn write_tod(self: &mut Self, shift: u32, value: u32) -> void {
+        let keep: u32 = ~(255u32 << shift);
+        let part: u32 = (value & 255u32) << shift;
+        if (self.regs[15] & 0x80u8) != 0u8 {
+            self.tod_alarm = (self.tod_alarm & keep) | part;
+            return;
+        }
+        // Writing the high byte stops the counter until the low byte is written.
+        if shift == 16u32 {
+            self.tod_running = false;
+        }
+        if shift == 0u32 {
+            self.tod_running = true;
+        }
+        self.tod = (self.tod & keep) | part;
+    }
+
+    // ---- registers ----
+
+    /// @brief Read a register. Reading ICR clears it; reading TOD high freezes the value
+    /// that is read back until TOD low has been read.
+    pub fn read(self: &mut Self, reg: i64) -> u32 {
+        switch reg {
+            case 0: { return self.port(0); }
+            case 1: { return self.port(1); }
+            case 4: { return self.timer_a & 255u32; }
+            case 5: { return self.timer_a >> 8; }
+            case 6: { return self.timer_b & 255u32; }
+            case 7: { return self.timer_b >> 8; }
+            case 8: {
+                let value: u32 = self.tod_latched ? self.tod_latch : self.tod;
+                self.tod_latched = false;
+                return value & 255u32;
+            }
+            case 9: { return ((self.tod_latched ? self.tod_latch : self.tod) >> 8) & 255u32; }
+            case 10: {
+                if !self.tod_latched {
+                    self.tod_latch = self.tod;
+                    self.tod_latched = true;
+                }
+                return self.tod_latch >> 16;
+            }
+            case 11: { return 0u32; }
+            case 13: {
+                let value: u32 = self.icr | (self.irq() ? 0x80u32 : 0u32);
+                self.icr = 0u32;
+                return value;
+            }
+            default: { return u32(self.regs[reg & 15]); }
+        }
+    }
+
+    pub fn write(self: &mut Self, reg: i64, data: u32) -> void {
+        let value: u32 = data & 255u32;
+        switch reg {
+            case 4: { self.latch_a = (self.latch_a & 0xFF00u32) | value; }
+            case 5: {
+                self.latch_a = (self.latch_a & 0xFFu32) | (value << 8);
+                self.load_stopped(14);
+            }
+            case 6: { self.latch_b = (self.latch_b & 0xFF00u32) | value; }
+            case 7: {
+                self.latch_b = (self.latch_b & 0xFFu32) | (value << 8);
+                self.load_stopped(15);
+            }
+            case 8: { self.write_tod(0u32, value); }
+            case 9: { self.write_tod(8u32, value); }
+            case 10: { self.write_tod(16u32, value); }
+            case 11: { return; }
+            case 13: {
+                // Bit 7 selects whether the other set bits enable or disable interrupts.
+                if (value & 0x80u32) != 0u32 {
+                    self.icr_mask = self.icr_mask | (value & 0x1Fu32);
+                } else {
+                    self.icr_mask = self.icr_mask & ~value;
+                }
+            }
+            case 14: { self.write_control(14, value); }
+            case 15: { self.write_control(15, value); }
+            default: { self.regs[reg & 15] = u8(value); }
+        }
+    }
+
+    fn load(self: &mut Self, control: i64) -> void {
+        if control == 14 {
+            self.timer_a = self.latch_a;
+        } else {
+            self.timer_b = self.latch_b;
+        }
+    }
+
+    // Writing a timer's high byte loads it if stopped and, in one-shot mode, starts it.
+    fn load_stopped(self: &mut Self, control: i64) -> void {
+        if (self.regs[control] & 8u8) != 0u8 {
+            self.regs[control] = self.regs[control] | 1u8;
+            self.load(control);
+        } else if (self.regs[control] & 1u8) == 0u8 {
+            self.load(control);
+        }
+    }
+
+    // Bit 4 is a strobe that reloads the timer; it always reads as zero.
+    fn write_control(self: &mut Self, control: i64, value: u32) -> void {
+        self.regs[control] = u8(value & 0xEFu32);
+        if (value & 0x10u32) != 0u32 {
+            self.load(control);
+        }
     }
 }

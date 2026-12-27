@@ -2,8 +2,12 @@
 /// \brief A500 address decoding and bus timing.
 ///
 /// The 24-bit address space is split into 256 banks of 64 KB. All memory lives in
-/// one allocation, and a bank is either an offset into it or a device. Every
-/// access advances `cycles`, so chip-RAM contention can be added here later.
+/// one allocation, and a bank is either an offset into it or a device.
+///
+/// `cycles` counts CPU clocks (7.09 MHz) and is the master clock. Every access and idle
+/// period moves it through `advance`, which runs the raster lines and CIA timers that fall
+/// due. Accesses to the chip bus (chip and slow RAM, custom registers) wait for a slot that
+/// DMA does not use, and CIA accesses are synchronized to the E clock.
 ///
 /// An optional log records each bus cycle for the 68000 vector tests.
 
@@ -21,6 +25,11 @@ pub struct Bus {
     var kind: fixedarray<i32, 256>;
     var base: fixedarray<i64, 256>;
     var cycles: i64;
+    // When `advance` next has to run the chips.
+    var next_event: i64;
+    // Start of the current raster line, and E clock ticks already given to the CIAs.
+    var line_start: i64;
+    var cia_ticks: i64;
     var overlay: bool;
     var slow_ram: bool;
     var flat: bool;
@@ -43,7 +52,11 @@ impl Bus {
         var b: Bus {};
         b.mem = alloc_bytes(0x180000);
         b.slow_ram = slow_ram;
+        b.custom.power_on();
+        b.cia_a.reset();
+        b.cia_b.reset();
         b.map_all();
+        b.schedule();
         return b;
     }
 
@@ -52,6 +65,7 @@ impl Bus {
         var b: Bus {};
         b.mem = alloc_bytes(0x1000000);
         b.flat = true;
+        b.next_event = 0x7FFFFFFFFFFFFFFF;
         b.map_all();
         return b;
     }
@@ -103,11 +117,89 @@ impl Bus {
         if self.flat {
             return;
         }
+        self.sync_cias();
         self.cia_a.reset();
         self.cia_b.reset();
         self.custom.reset();
+        self.schedule();
         self.update_overlay();
     }
+
+    // ---- time ----
+
+    fn advance(self: &mut Self, count: i64) -> void {
+        self.cycles += count;
+        unlikely if self.cycles >= self.next_event {
+            self.run_events();
+        }
+    }
+
+    // A raster line takes 227 colour clocks, or 454 CPU cycles.
+    fn run_events(self: &mut Self) -> void {
+        while self.cycles - self.line_start >= 454 {
+            self.line_start += 454;
+            let new_frame: bool = self.custom.next_line();
+            self.cia_b.tod_pulse();
+            if new_frame {
+                self.cia_a.tod_pulse();
+            }
+        }
+        self.sync_cias();
+        self.schedule();
+    }
+
+    /// @brief Bring the CIA timers and their interrupt lines up to date.
+    fn sync_cias(self: &mut Self) -> void {
+        let now: i64 = self.cycles / 10;
+        let ticks: u32 = u32(now - self.cia_ticks);
+        self.cia_ticks = now;
+        self.cia_a.advance(ticks);
+        self.cia_b.advance(ticks);
+        self.custom.set_cia_lines(self.cia_a.irq(), self.cia_b.irq());
+    }
+
+    fn schedule(self: &mut Self) -> void {
+        let a: u32 = self.cia_a.ticks_to_underflow();
+        let b: u32 = self.cia_b.ticks_to_underflow();
+        let timer: i64 = (self.cia_ticks + i64(a < b ? a : b)) * 10;
+        let line: i64 = self.line_start + 454;
+        self.next_event = timer < line ? timer : line;
+    }
+
+    /// @brief Horizontal beam position in colour clocks (0-226).
+    pub fn beam_h(self: &Self) -> u32 {
+        return u32((self.cycles - self.line_start) / 2);
+    }
+
+    /// @brief Interrupt level on the CPU's IPL pins.
+    pub fn ipl(self: &Self) -> u32 {
+        return self.custom.ipl;
+    }
+
+    /// @brief Cycles of a 6800-style access (CIAs and interrupt acknowledge), which has to
+    /// end with the E clock: 10 to 18, depending on when it starts.
+    pub fn e_clock_cycles(self: &Self) -> u32 {
+        return 10u32 + (10u32 - u32(self.cycles % 10)) % 10u32;
+    }
+
+    // Advance over one bus cycle to `addr`, including any wait for the device.
+    fn bus_cycle(self: &mut Self, addr: u32) -> void {
+        if !self.flat {
+            let kind: i32 = self.kind[i64((addr >> 16) & 255u32)];
+            if kind == 3 {
+                self.advance(i64(self.e_clock_cycles()));
+                return;
+            }
+            if kind == 1 || kind == 4 {
+                while self.custom.slot_taken(self.beam_h()) {
+                    self.advance(2);
+                }
+            }
+        }
+        self.advance(4);
+    }
+
+    // ---- memory ----
 
     /// @brief Install a 256 KB (mirrored) or 512 KB Kickstart image from a file.
     /// Returns an empty string, or the reason it was rejected.
@@ -170,7 +262,7 @@ impl Bus {
 
     /// @brief Internal CPU cycles during which the bus is free.
     pub fn idle(self: &mut Self, count: u32) -> void {
-        self.cycles += i64(count);
+        self.advance(i64(count));
         if self.log_on {
             self.log_entry(0u32, count, 0u32, 0u32, 0u32, 0u32, 0u32);
         }
@@ -190,7 +282,7 @@ impl Bus {
             return (self.cia_read(addr, true) << 8) | self.cia_read(addr, false);
         }
         if kind == 4 {
-            return self.custom.read(addr);
+            return self.custom.read(addr, self.beam_h());
         }
         return 0xFFFFu32;
     }
@@ -198,10 +290,14 @@ impl Bus {
     // CIA-B answers on the high byte when A13 is low, CIA-A on the low byte when A12 is low.
     fn cia_read(self: &mut Self, addr: u32, high: bool) -> u32 {
         let reg: i64 = i64((addr >> 8) & 15u32);
-        if high {
-            return (addr & 0x2000u32) == 0u32 ? self.cia_b.read(reg) : 255u32;
+        if (addr & (high ? 0x2000u32 : 0x1000u32)) != 0u32 {
+            return 255u32;
         }
-        return (addr & 0x1000u32) == 0u32 ? self.cia_a.read(reg) : 255u32;
+        self.sync_cias();
+        let value: u32 = high ? self.cia_b.read(reg) : self.cia_a.read(reg);
+        // Reading ICR releases the interrupt line.
+        self.custom.set_cia_lines(self.cia_a.irq(), self.cia_b.irq());
+        return value;
     }
 
     /// @brief Write the selected byte lanes of a word without timing or logging.
@@ -222,6 +318,7 @@ impl Bus {
         }
         if kind == 3 {
             let reg: i64 = i64((addr >> 8) & 15u32);
+            self.sync_cias();
             if high && (addr & 0x2000u32) == 0u32 {
                 self.cia_b.write(reg, value >> 8);
             }
@@ -229,6 +326,8 @@ impl Bus {
                 self.cia_a.write(reg, value);
                 self.update_overlay();
             }
+            self.custom.set_cia_lines(self.cia_a.irq(), self.cia_b.irq());
+            self.schedule();
             return;
         }
         if kind == 4 {
@@ -242,7 +341,7 @@ impl Bus {
     }
 
     pub fn read16(self: &mut Self, addr: u32, fc: u32) -> u32 {
-        self.cycles += 4;
+        self.bus_cycle(addr);
         let value: u32 = self.peek16(addr);
         if self.log_on {
             self.log_entry(2u32, 4u32, fc, addr, value, 1u32, 1u32);
@@ -251,7 +350,7 @@ impl Bus {
     }
 
     pub fn write16(self: &mut Self, addr: u32, value: u32, fc: u32) -> void {
-        self.cycles += 4;
+        self.bus_cycle(addr);
         self.poke_lanes(addr, value, true, true);
         if self.log_on {
             self.log_entry(1u32, 4u32, fc, addr, value & 0xFFFFu32, 1u32, 1u32);
@@ -259,7 +358,7 @@ impl Bus {
     }
 
     pub fn read8(self: &mut Self, addr: u32, fc: u32) -> u32 {
-        self.cycles += 4;
+        self.bus_cycle(addr);
         let word: u32 = self.peek16(addr);
         let odd: u32 = addr & 1u32;
         if self.log_on {
@@ -269,7 +368,7 @@ impl Bus {
     }
 
     pub fn write8(self: &mut Self, addr: u32, value: u32, fc: u32) -> void {
-        self.cycles += 4;
+        self.bus_cycle(addr);
         let odd: u32 = addr & 1u32;
         let both: u32 = (value & 255u32) * 257u32;
         self.poke_lanes(addr, both, odd == 0u32, odd != 0u32);

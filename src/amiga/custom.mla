@@ -1,48 +1,218 @@
 /// \file custom.mla
-/// \brief Custom chip register stub (DFF000). Writes are latched, and the four
-/// set/clear registers read back correctly. Nothing else has any effect yet.
+/// \brief Custom chips (DFF000): register file, interrupts, PAL beam and DMA slots.
+///
+/// A raster line is 227 colour clocks (two CPU cycles each), and the chip bus serves one
+/// access per colour clock. `slot_taken` tells which ones DMA uses. Only refresh and
+/// bitplane DMA are counted: disk, audio, sprites, copper and blitter are not emulated yet,
+/// and bitplane slots are reserved without fetching any data.
 
 pub struct Custom {
     var regs: fixedarray<u16, 256>;
+    var intena: u32;
+    var intreq: u32;
+    // Interrupt level on the CPU's IPL pins.
+    var ipl: u32;
+    // CIA interrupt outputs as INTREQ bits. They are levels, so they keep the bit set.
+    var cia_lines: u32;
+    var line: u32;
+    var long_frame: bool;
+    var frames: i64;
+    // Bitplane DMA for the current line, recomputed when a line starts or a register changes.
+    var planes: u32;
+    var hires: bool;
+    var fetch_start: u32;
+    var fetch_span: u32;
 };
 
 impl Custom {
+    pub fn power_on(self: &mut Self) -> void {
+        self.long_frame = true;
+        self.reset();
+    }
+
+    /// @brief RESET line. The beam keeps running.
     pub fn reset(self: &mut Self) -> void {
         var k: i64 = 0;
         while k < 256 {
             self.regs[k] = 0u16;
             k += 1;
         }
+        self.intena = 0u32;
+        self.intreq = 0u32;
+        self.cia_lines = 0u32;
+        self.ipl = 0u32;
+        self.update_fetch();
     }
 
-    /// @brief Read the word register at byte offset `offset` (0-1FE).
-    pub fn read(self: &Self, offset: u32) -> u32 {
+    // ---- interrupts ----
+
+    fn update_ipl(self: &mut Self) -> void {
+        self.intreq = self.intreq | self.cia_lines;
+        self.ipl = 0u32;
+        if (self.intena & 0x4000u32) == 0u32 {
+            return;
+        }
+        let pending: u32 = self.intena & self.intreq & 0x3FFFu32;
+        if (pending & 0x2000u32) != 0u32 {
+            self.ipl = 6u32;
+        } else if (pending & 0x1800u32) != 0u32 {
+            self.ipl = 5u32;
+        } else if (pending & 0x0780u32) != 0u32 {
+            self.ipl = 4u32;
+        } else if (pending & 0x0070u32) != 0u32 {
+            self.ipl = 3u32;
+        } else if (pending & 0x0008u32) != 0u32 {
+            self.ipl = 2u32;
+        } else if pending != 0u32 {
+            self.ipl = 1u32;
+        }
+    }
+
+    pub fn request_interrupt(self: &mut Self, mask: u32) -> void {
+        self.intreq = self.intreq | mask;
+        self.update_ipl();
+    }
+
+    /// @brief CIA-A drives PORTS (level 2) and CIA-B drives EXTER (level 6).
+    pub fn set_cia_lines(self: &mut Self, a: bool, b: bool) -> void {
+        let lines: u32 = (a ? 0x0008u32 : 0u32) | (b ? 0x2000u32 : 0u32);
+        if lines != self.cia_lines {
+            self.cia_lines = lines;
+            self.update_ipl();
+        }
+    }
+
+    // ---- beam ----
+
+    pub fn lines_in_frame(self: &Self) -> u32 {
+        return self.long_frame ? 313u32 : 312u32;
+    }
+
+    /// @brief Start the next raster line. Returns true when it is the first of a frame.
+    pub fn next_line(self: &mut Self) -> bool {
+        self.line += 1u32;
+        let wrapped: bool = self.line >= self.lines_in_frame();
+        if wrapped {
+            self.line = 0u32;
+            self.frames += 1;
+            // Interlace alternates 313 and 312 line fields.
+            if (self.regs[0x100 / 2] & 4u16) != 0u16 {
+                self.long_frame = !self.long_frame;
+            }
+            self.request_interrupt(0x0020u32);
+        }
+        self.update_fetch();
+        return wrapped;
+    }
+
+    // ---- DMA slots ----
+
+    fn update_fetch(self: &mut Self) -> void {
+        self.planes = 0u32;
+        // DMACON: DMAEN and BPLEN
+        if (self.regs[0x096 / 2] & 0x0300u16) != 0x0300u16 {
+            return;
+        }
+        let top: u32 = u32(self.regs[0x08E / 2]) >> 8;
+        // DIWSTOP has no bit for V8, which is the inverse of V7.
+        let stop: u32 = u32(self.regs[0x090 / 2]) >> 8;
+        let bottom: u32 = stop | ((~stop & 0x80u32) << 1);
+        if self.line < top || self.line >= bottom {
+            return;
+        }
+        let start: u32 = u32(self.regs[0x092 / 2]) & 0xFCu32;
+        let last: u32 = u32(self.regs[0x094 / 2]) & 0xFCu32;
+        self.fetch_start = start < 0x18u32 ? 0x18u32 : start;
+        let end: u32 = last > 0xD8u32 ? 0xD8u32 : last;
+        if end < self.fetch_start {
+            return;
+        }
+        // Fetches come in groups of eight slots; the group containing DDFSTOP completes.
+        self.fetch_span = ((end - self.fetch_start) & ~7u32) + 8u32;
+        let control: u32 = u32(self.regs[0x100 / 2]);
+        let count: u32 = (control >> 12) & 7u32;
+        self.hires = (control & 0x8000u32) != 0u32;
+        // OCS fetches four planes for the invalid low-resolution count of seven.
+        self.planes = count == 7u32 ? 4u32 : count;
+        if self.hires && count > 4u32 {
+            self.planes = 0u32;
+        }
+    }
+
+    /// @brief True if DMA uses colour clock `h` (0-226) of the current line.
+    pub fn slot_taken(self: &Self, h: u32) -> bool {
+        // Memory refresh always runs, in four fixed slots.
+        if h == 1u32 || h == 3u32 || h == 5u32 || h == 0xE2u32 {
+            return true;
+        }
+        if self.planes == 0u32 || h < self.fetch_start || h >= self.fetch_start + self.fetch_span {
+            return false;
+        }
+        let at: u32 = h - self.fetch_start;
+        // The plane fetched in each slot, one hex digit per slot from the lowest digit up.
+        // 0 is always free. Low resolution: - 4 6 2 - 3 5 1; high resolution: 4 2 3 1.
+        let plane: u32 = self.hires ? (0x1324u32 >> ((at & 3u32) * 4u32)) & 15u32
+                                    : (0x15302640u32 >> ((at & 7u32) * 4u32)) & 15u32;
+        return plane != 0u32 && plane <= self.planes;
+    }
+
+    // ---- registers ----
+
+    /// @brief Read the word register at byte offset `offset` (0-1FE); `h` is the beam position.
+    pub fn read(self: &Self, offset: u32, h: u32) -> u32 {
         let reg: u32 = offset & 510u32;
         switch reg {
-            case 0x002u32: { return u32(self.regs[0x096 / 2]) & 0x7FFFu32; } // DMACONR
-            case 0x010u32: { return u32(self.regs[0x09E / 2]) & 0x7FFFu32; } // ADKCONR
-            case 0x01Cu32: { return u32(self.regs[0x09A / 2]) & 0x7FFFu32; } // INTENAR
-            case 0x01Eu32: { return u32(self.regs[0x09C / 2]) & 0x7FFFu32; } // INTREQR
-            case 0x004u32: { return 0u32; } // VPOSR: OCS PAL Agnus, line 0
-            case 0x006u32: { return 0u32; } // VHPOSR
+            case 0x002u32: { return u32(self.regs[0x096 / 2]); } // DMACONR
+            case 0x004u32: { // VPOSR: long frame, OCS PAL Agnus (ID 0), V8
+                return (self.long_frame ? 0x8000u32 : 0u32) | (self.line >> 8);
+            }
+            case 0x006u32: { return ((self.line & 255u32) << 8) | h; } // VHPOSR
+            case 0x010u32: { return u32(self.regs[0x09E / 2]); } // ADKCONR
+            case 0x01Cu32: { return self.intena; } // INTENAR
+            case 0x01Eu32: { return self.intreq; } // INTREQR
             default: { return 0xFFFFu32; }
         }
     }
 
-    pub fn write(self: &mut Self, offset: u32, value: u32) -> void {
+    // Bit 15 selects whether the other set bits are set or cleared.
+    fn set_clear(self: &Self, old: u32, value: u32) -> u32 {
+        let bits: u32 = value & 0x7FFFu32;
+        return (value & 0x8000u32) != 0u32 ? old | bits : old & ~bits;
+    }
+
+    pub fn write(self: &mut Self, offset: u32, data: u32) -> void {
         let reg: u32 = offset & 510u32;
         let index: i64 = i64(reg >> 1);
-        if reg == 0x096u32 || reg == 0x09Au32 || reg == 0x09Cu32 || reg == 0x09Eu32 {
-            // Bit 15 selects whether the other set bits are set or cleared.
-            let bits: u32 = value & 0x7FFFu32;
-            let old: u32 = u32(self.regs[index]);
-            if (value & 0x8000u32) != 0u32 {
-                self.regs[index] = u16(old | bits);
-            } else {
-                self.regs[index] = u16(old & ~bits & 0x7FFFu32);
+        let value: u32 = data & 0xFFFFu32;
+        switch reg {
+            case 0x02Au32: { // VPOSW
+                self.long_frame = (value & 0x8000u32) != 0u32;
+                self.line = (self.line & 255u32) | ((value & 1u32) << 8);
+                self.update_fetch();
             }
-            return;
+            case 0x02Cu32: { // VHPOSW: the horizontal part is ignored
+                self.line = (self.line & 256u32) | (value >> 8);
+                self.update_fetch();
+            }
+            case 0x096u32: {
+                self.regs[index] = u16(self.set_clear(u32(self.regs[index]), value));
+                self.update_fetch();
+            }
+            case 0x09Eu32: { self.regs[index] = u16(self.set_clear(u32(self.regs[index]), value)); }
+            case 0x09Au32: {
+                self.intena = self.set_clear(self.intena, value);
+                self.update_ipl();
+            }
+            case 0x09Cu32: {
+                self.intreq = self.set_clear(self.intreq, value);
+                self.update_ipl();
+            }
+            default: {
+                self.regs[index] = u16(value);
+                if reg == 0x100u32 || (reg >= 0x08Eu32 && reg <= 0x094u32) {
+                    self.update_fetch();
+                }
+            }
         }
-        self.regs[index] = u16(value & 0xFFFFu32);
     }
 }

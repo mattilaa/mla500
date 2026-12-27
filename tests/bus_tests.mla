@@ -96,16 +96,16 @@ fn test_set_clear_registers() -> void {
 #[test]
 fn test_cia_lanes() -> void {
     var b: Bus = Bus::amiga(false);
-    // CIA-A register 4 is BFE401 (odd); CIA-B register 4 is BFD400 (even).
-    b.write8(0xBFE401u32, 0x12u32, 5u32);
-    b.write8(0xBFD400u32, 0x34u32, 5u32);
-    same(0x12u32, b.read8(0xBFE401u32, 5u32));
-    same(0x34u32, b.read8(0xBFD400u32, 5u32));
-    same(0xFFu32, b.read8(0xBFE400u32, 5u32));
+    // The serial data register of CIA-A is BFEC01 (odd), that of CIA-B BFDC00 (even).
+    b.write8(0xBFEC01u32, 0x12u32, 5u32);
+    b.write8(0xBFDC00u32, 0x34u32, 5u32);
+    same(0x12u32, b.read8(0xBFEC01u32, 5u32));
+    same(0x34u32, b.read8(0xBFDC00u32, 5u32));
+    same(0xFFu32, b.read8(0xBFEC00u32, 5u32));
 }
 
 #[test]
-fn test_every_access_takes_four_cycles() -> void {
+fn test_rom_access_takes_four_cycles() -> void {
     var b: Bus = Bus::amiga(false);
     b.read16(0u32, 6u32);
     b.write8(0x1001u32, 0u32, 5u32);

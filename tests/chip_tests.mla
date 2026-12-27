@@ -1,0 +1,367 @@
+/// \file chip_tests.mla
+/// \brief CIA timers and event counters, interrupts, the raster beam and DMA slots.
+
+mod std::testing;
+mod amiga::bus;
+mod amiga::cia;
+mod amiga::custom;
+mod m68k::cpu;
+mod m68k::ea;
+mod m68k::decode;
+use std::testing::*;
+use amiga::bus::*;
+use amiga::cia::*;
+use amiga::custom::*;
+use m68k::cpu::*;
+use m68k::ea::*;
+use m68k::decode::*;
+
+fn same(expected: u32, actual: u32) -> void {
+    expect_eq_i64(i64(expected), i64(actual));
+}
+
+fn cia() -> Cia {
+    var c: Cia {};
+    c.reset();
+    return c;
+}
+
+fn machine() -> Bus {
+    var b: Bus = Bus::amiga(false);
+    b.write8(0xBFE201u32, 3u32, 5u32);
+    b.write8(0xBFE001u32, 2u32, 5u32);
+    return b;
+}
+
+// Idle until the beam is at colour clock `h` of line `v`.
+fn go_to(b: &mut Bus, v: u32, h: u32) -> void {
+    while b.custom.line != v || b.beam_h() != h {
+        b.idle(2u32);
+    }
+}
+
+// ---- CIA ----
+
+#[test]
+fn test_continuous_timer_period_is_latch_plus_one() -> void {
+    var c: Cia = cia();
+    c.write(4, 9u32);
+    c.write(5, 0u32);
+    c.write(14, 0x11u32);
+    c.advance(9u32);
+    same(0u32, c.read(4));
+    same(0u32, c.read(13));
+    c.advance(1u32);
+    same(9u32, c.read(4));
+    same(1u32, c.read(13));
+    same(0u32, c.read(13));
+    c.advance(1000u32);
+    same(9u32, c.read(4));
+    same(1u32, c.read(14));
+}
+
+#[test]
+fn test_one_shot_timer_starts_on_high_write_and_stops() -> void {
+    var c: Cia = cia();
+    c.write(15, 0x08u32);
+    c.write(6, 0x02u32);
+    c.write(7, 0x01u32);
+    same(0x09u32, c.read(15));
+    c.advance(258u32);
+    same(0x09u32, c.read(15));
+    c.advance(1u32);
+    same(0x08u32, c.read(15));
+    c.advance(5000u32);
+    same(0x02u32, c.read(6));
+    same(0x01u32, c.read(7));
+    same(2u32, c.read(13));
+}
+
+#[test]
+fn test_timer_b_counts_timer_a_underflows() -> void {
+    var c: Cia = cia();
+    c.write(4, 4u32);
+    c.write(5, 0u32);
+    c.write(6, 2u32);
+    c.write(7, 0u32);
+    c.write(15, 0x41u32);
+    c.write(14, 0x01u32);
+    c.advance(14u32);
+    same(0u32, c.read(6));
+    c.read(13);
+    c.advance(1u32);
+    same(2u32, c.read(6));
+    same(3u32, c.read(13));
+}
+
+#[test]
+fn test_bulk_advance_equals_single_ticks() -> void {
+    var bulk: Cia = cia();
+    var single: Cia = cia();
+    bulk.write(4, 6u32);
+    bulk.write(5, 0u32);
+    bulk.write(6, 10u32);
+    bulk.write(7, 0u32);
+    bulk.write(14, 1u32);
+    bulk.write(15, 1u32);
+    single.write(4, 6u32);
+    single.write(5, 0u32);
+    single.write(6, 10u32);
+    single.write(7, 0u32);
+    single.write(14, 1u32);
+    single.write(15, 1u32);
+    var n: u32 = 1u32;
+    while n < 60u32 {
+        bulk.advance(n);
+        var k: u32 = 0u32;
+        while k < n {
+            single.advance(1u32);
+            k += 1u32;
+        }
+        same(single.timer_a, bulk.timer_a);
+        same(single.timer_b, bulk.timer_b);
+        same(single.icr, bulk.icr);
+        n += 1u32;
+    }
+}
+
+#[test]
+fn test_interrupt_mask_sets_and_clears() -> void {
+    var c: Cia = cia();
+    c.write(13, 0x83u32);
+    c.write(13, 0x02u32);
+    c.icr = 2u32;
+    expect_false(c.irq());
+    c.icr = 3u32;
+    expect_true(c.irq());
+    same(0x83u32, c.read(13));
+    expect_false(c.irq());
+}
+
+#[test]
+fn test_event_counter_latch_and_alarm() -> void {
+    var c: Cia = cia();
+    c.write(15, 0x80u32);
+    c.write(10, 0x01u32);
+    c.write(9, 0x00u32);
+    c.write(8, 0x01u32);
+    c.write(15, 0x00u32);
+    c.write(10, 0x00u32);
+    c.write(9, 0xFFu32);
+    c.tod_pulse();
+    c.write(8, 0xFFu32);
+    same(0x00FFFFu32, c.tod);
+    same(0u32, c.read(10));
+    c.tod_pulse();
+    // Frozen since the high byte was read, until the low byte is.
+    same(0xFFu32, c.read(9));
+    same(0xFFu32, c.read(8));
+    same(0u32, c.read(13));
+    c.tod_pulse();
+    same(4u32, c.read(13));
+    same(1u32, c.read(10));
+}
+
+// ---- interrupts ----
+
+#[test]
+fn test_interrupt_levels() -> void {
+    var b: Bus = machine();
+    let levels: list<i32> = [1, 1, 1, 2, 3, 3, 3, 4, 4, 4, 4, 5, 5, 6];
+    b.write16(0xDFF09Au32, 0xFFFFu32, 5u32);
+    var source: u32 = 0u32;
+    for level in levels {
+        b.write16(0xDFF09Cu32, 0x8000u32 | (1u32 << source), 5u32);
+        expect_eq_i32(level, i32(b.ipl()));
+        b.write16(0xDFF09Cu32, 1u32 << source, 5u32);
+        same(0u32, b.ipl());
+        source += 1u32;
+    }
+    // Without the master enable nothing gets through.
+    b.write16(0xDFF09Au32, 0x4000u32, 5u32);
+    b.write16(0xDFF09Cu32, 0xBFFFu32, 5u32);
+    same(0u32, b.ipl());
+}
+
+#[test]
+fn test_cia_interrupt_stays_until_icr_is_read() -> void {
+    var b: Bus = machine();
+    b.write16(0xDFF09Au32, 0xC008u32, 5u32);
+    b.write8(0xBFED01u32, 0x81u32, 5u32);
+    b.write8(0xBFE401u32, 99u32, 5u32);
+    b.write8(0xBFE501u32, 0u32, 5u32);
+    b.write8(0xBFEE01u32, 0x09u32, 5u32);
+    b.idle(900u32);
+    same(0u32, b.ipl());
+    b.idle(100u32);
+    same(2u32, b.ipl());
+    // The CIA still asserts its line, so clearing INTREQ alone has no effect.
+    b.write16(0xDFF09Cu32, 0x0008u32, 5u32);
+    same(2u32, b.ipl());
+    same(0x81u32, b.read8(0xBFED01u32, 5u32));
+    b.write16(0xDFF09Cu32, 0x0008u32, 5u32);
+    same(0u32, b.ipl());
+}
+
+// ---- beam ----
+
+#[test]
+fn test_beam_counts_a_pal_frame() -> void {
+    var b: Bus = machine();
+    go_to(&mut b, 0u32, 0u32);
+    let start: i64 = b.cycles;
+    b.write16(0xDFF09Cu32, 0x0020u32, 5u32);
+    go_to(&mut b, 0x105u32, 0x40u32);
+    same(0x8001u32, b.custom.read(4u32, b.beam_h()));
+    same(0x0540u32, b.custom.read(6u32, b.beam_h()));
+    same(0u32, b.custom.intreq & 0x20u32);
+    go_to(&mut b, 0u32, 0u32);
+    expect_eq_i64(313 * 454, b.cycles - start);
+    same(0x20u32, b.custom.intreq & 0x20u32);
+}
+
+#[test]
+fn test_interlace_alternates_frame_length() -> void {
+    var b: Bus = machine();
+    b.write16(0xDFF100u32, 0x0004u32, 5u32);
+    go_to(&mut b, 0u32, 0u32);
+    let start: i64 = b.cycles;
+    b.idle(2u32);
+    go_to(&mut b, 0u32, 0u32);
+    b.idle(2u32);
+    go_to(&mut b, 0u32, 0u32);
+    expect_eq_i64(625 * 454, b.cycles - start);
+}
+
+#[test]
+fn test_event_counters_count_lines_and_frames() -> void {
+    var b: Bus = machine();
+    b.write8(0xBFE801u32, 0u32, 5u32);
+    b.write8(0xBFD800u32, 0u32, 5u32);
+    let line: i64 = i64(b.custom.line);
+    var k: i32 = 0;
+    while k < 313 * 2 {
+        b.idle(454u32);
+        k += 1;
+    }
+    same(2u32, b.cia_a.tod);
+    same(626u32, b.cia_b.tod);
+    expect_eq_i64(line, i64(b.custom.line));
+}
+
+// ---- bus timing ----
+
+fn chip_read_cycles(b: &mut Bus, h: u32) -> i64 {
+    go_to(&mut b, 100u32, h);
+    let start: i64 = b.cycles;
+    b.read16(0x1000u32, 5u32);
+    return b.cycles - start;
+}
+
+#[test]
+fn test_chip_access_waits_for_refresh() -> void {
+    var b: Bus = machine();
+    expect_eq_i64(4, chip_read_cycles(&mut b, 2u32));
+    expect_eq_i64(6, chip_read_cycles(&mut b, 3u32));
+    expect_eq_i64(4, chip_read_cycles(&mut b, 7u32));
+    // ROM is not on the chip bus.
+    go_to(&mut b, 100u32, 3u32);
+    let start: i64 = b.cycles;
+    b.read16(0xF80000u32, 6u32);
+    expect_eq_i64(4, b.cycles - start);
+}
+
+fn slots_used(b: &Bus) -> i32 {
+    var used: i32 = 0;
+    var h: u32 = 0u32;
+    while h < 227u32 {
+        used += b.custom.slot_taken(h) ? 1 : 0;
+        h += 1u32;
+    }
+    return used;
+}
+
+fn display(b: &mut Bus, control: u32, start: u32, stop: u32) -> void {
+    b.write16(0xDFF08Eu32, 0x2C81u32, 5u32);
+    b.write16(0xDFF090u32, 0x2CC1u32, 5u32);
+    b.write16(0xDFF092u32, start, 5u32);
+    b.write16(0xDFF094u32, stop, 5u32);
+    b.write16(0xDFF096u32, 0x8300u32, 5u32);
+    b.write16(0xDFF100u32, control, 5u32);
+}
+
+#[test]
+fn test_bitplane_slots() -> void {
+    var b: Bus = machine();
+    go_to(&mut b, 100u32, 0u32);
+    expect_eq_i32(4, slots_used(&b));
+    // A 320 pixel line is 20 words per plane.
+    display(&mut b, 0x4000u32, 0x38u32, 0xD0u32);
+    go_to(&mut b, 101u32, 0u32);
+    expect_eq_i32(4 + 80, slots_used(&b));
+    // Up to four planes leave every even slot to the CPU; six do not.
+    expect_false(b.custom.slot_taken(0x3Au32));
+    b.write16(0xDFF100u32, 0x6000u32, 5u32);
+    expect_eq_i32(4 + 120, slots_used(&b));
+    expect_true(b.custom.slot_taken(0x3Au32));
+    // Four high resolution planes take the whole fetch period: 40 words each.
+    display(&mut b, 0xC000u32, 0x3Cu32, 0xD4u32);
+    expect_eq_i32(4 + 160, slots_used(&b));
+    expect_eq_i64((0xDC - 0x3C) * 2 + 4, chip_read_cycles(&mut b, 0x3Cu32));
+    // Outside the window (lines 2C to 12B) nothing is fetched.
+    go_to(&mut b, 0x12Bu32, 0u32);
+    expect_eq_i32(4 + 160, slots_used(&b));
+    go_to(&mut b, 0x12Cu32, 0u32);
+    expect_eq_i32(4, slots_used(&b));
+}
+
+#[test]
+fn test_cia_access_follows_the_e_clock() -> void {
+    var b: Bus = machine();
+    var phase: u32 = 0u32;
+    while phase < 10u32 {
+        while u32(b.cycles % 10) != phase {
+            b.idle(2u32);
+        }
+        let start: i64 = b.cycles;
+        b.read8(0xBFE001u32, 5u32);
+        expect_eq_i64(0, b.cycles % 10);
+        expect_eq_i64(phase == 0u32 ? 10 : i64(20u32 - phase), b.cycles - start);
+        phase += 2u32;
+    }
+}
+
+// ---- whole machine ----
+
+#[test]
+fn test_vertical_blank_interrupt_counts_frames() -> void {
+    // Boot from ROM, install a level 3 handler and count ten frames in D7.
+    let rom: list<i32> = [0x0004, 0x0000, 0x00F8, 0x0010, 0, 0, 0, 0,
+        0x13FC, 0x0003, 0x00BF, 0xE201,          // F80010 move.b #3,$BFE201
+        0x13FC, 0x0002, 0x00BF, 0xE001,          // F80018 move.b #2,$BFE001
+        0x21FC, 0x00F8, 0x0040, 0x006C,          // F80020 move.l #$F80040,$6C.w
+        0x7E00,                                  // F80028 moveq #0,d7
+        0x33FC, 0xC020, 0x00DF, 0xF09A,          // F8002A move.w #$C020,INTENA
+        0x4E72, 0x2000,                          // F80032 stop #$2000
+        0x60FA,                                  // F80036 bra.s F80032
+        0, 0, 0, 0,
+        0x33FC, 0x0020, 0x00DF, 0xF09C,          // F80040 move.w #$0020,INTREQ
+        0x5287,                                  // F80048 addq.l #1,d7
+        0x4E73];                                 // F8004A rte
+    var c: Cpu = Cpu::new(Bus::amiga(false));
+    var at: i64 = 0;
+    for word in rom {
+        c.bus.poke_rom(at, u32(word));
+        at += 2;
+    }
+    c.reset();
+    while c.bus.custom.frames < 10 && !c.halted {
+        c.step();
+    }
+    while c.bus.custom.line < 2u32 {
+        c.step();
+    }
+    expect_false(c.halted);
+    same(10u32, c.r[7]);
+    expect_true(c.stopped);
+}
