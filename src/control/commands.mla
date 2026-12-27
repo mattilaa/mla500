@@ -343,6 +343,14 @@ impl Machine {
             self.cpu.bus.set_speed(times);
             return "ok";
         }
+        if same_text(verb, "blend") {
+            let blend: i64 = blend_mode(word(request, 1));
+            if blend < 0 {
+                return "error: use blend auto, on or off";
+            }
+            self.blend = blend;
+            return "ok";
+        }
         if same_text(verb, "sync") {
             let mode: i64 = sync_mode(word(request, 1));
             if mode < 0 {
