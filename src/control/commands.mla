@@ -299,6 +299,14 @@ impl Machine {
             }
             return "ok";
         }
+        if same_text(verb, "drive-sound") {
+            let percent: i64 = level(word(request, 1), 50);
+            if percent < 0 {
+                return "error: use drive-sound on, off or a level from 0 to 100";
+            }
+            self.sound.mixer.set_drives(f64(percent) / 100.0);
+            return "ok";
+        }
         if same_text(verb, "channel") {
             let channel: i64 = whole_number(word(request, 1), 0, 3);
             let percent: i64 = whole_number(word(request, 2), 0, 100);

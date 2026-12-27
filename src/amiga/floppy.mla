@@ -15,6 +15,8 @@ pub struct Drive {
     var image: ptr<u8>;
     var inserted: bool;
     var path: str8;
+    // How often a disk went in or out.
+    var changes: i64;
     // Set when a disk is removed or inserted, until the head steps with a disk in.
     var changed: bool;
     var motor: bool;
@@ -54,12 +56,14 @@ impl Drive {
         self.changed = true;
         self.track_number = 0xFFFFu32;
         self.path = path;
+        self.changes += 1;
         return "";
     }
 
     pub fn eject(self: &mut Self) -> void {
         if self.inserted {
             free_bytes(self.image);
+            self.changes += 1;
         }
         self.inserted = false;
         self.changed = true;
@@ -214,6 +218,12 @@ pub struct Floppy {
     var sync_match: bool;
     // The motor or the controller is on, so `run` has to be called.
     var active: bool;
+
+    // For the sound of the drives: the last 64 head steps, as twice the frame of sound that
+    // was being made, plus one if the head was at its stop; and how many there have been.
+    var steps: ptr<i64>;
+    var step_count: i64;
+    var now: i64;
 };
 
 impl Floppy {
@@ -224,6 +234,9 @@ impl Floppy {
             n += 1;
         }
         self.drives[0].connected = true;
+        unsafe {
+            self.steps = ptr_from_address<i64>(ptr_address(alloc_bytes(512)));
+        }
         self.lines = 255u32;
     }
 
@@ -240,6 +253,33 @@ impl Floppy {
     fn update_active(self: &mut Self) -> void {
         self.active = self.dma || self.drives[0].motor || self.drives[1].motor || self.drives[2].motor
             || self.drives[3].motor;
+    }
+
+    /// @brief Number of motors running.
+    pub fn motors(self: &Self) -> i64 {
+        var count: i64 = 0;
+        var n: i64 = 0;
+        while n < 4 {
+            count += self.drives[n].motor ? 1 : 0;
+            n += 1;
+        }
+        return count;
+    }
+
+    /// @brief Number of disks in the drives.
+    pub fn disks(self: &Self) -> i64 {
+        var count: i64 = 0;
+        var n: i64 = 0;
+        while n < 4 {
+            count += self.drives[n].inserted ? 1 : 0;
+            n += 1;
+        }
+        return count;
+    }
+
+    /// @brief How often a disk went in or out of any drive.
+    pub fn changes(self: &Self) -> i64 {
+        return self.drives[0].changes + self.drives[1].changes + self.drives[2].changes + self.drives[3].changes;
     }
 
     fn selected(self: &Self, n: i64) -> bool {
@@ -270,7 +310,12 @@ impl Floppy {
                     self.drives[n].set_motor((value & 0x80u32) == 0u32);
                 }
                 if step {
+                    let from: u32 = self.drives[n].cylinder;
                     self.drives[n].step_head((value & 2u32) == 0u32);
+                    unsafe {
+                        self.steps[self.step_count & 63] = self.now * 2 + (self.drives[n].cylinder == from ? 1 : 0);
+                    }
+                    self.step_count += 1;
                 }
             }
             n += 1;

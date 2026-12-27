@@ -145,8 +145,12 @@ impl Machine {
                 }
                 screen.upload(&self.cpu.bus.custom);
             }
-            self.cpu.bus.custom.paula.pace = self.sound.feed(self.cpu.bus.custom.paula.frames,
-                self.cpu.bus.custom.paula.made, speed);
+            let motors: i64 = self.cpu.bus.custom.disk.motors();
+            let disks: i64 = self.cpu.bus.custom.disk.disks();
+            self.sound.drives.watch(motors, disks, self.cpu.bus.custom.disk.changes());
+            let pace: i64 = self.sound.feed(self.cpu.bus.custom.paula.frames, self.cpu.bus.custom.paula.made,
+                self.cpu.bus.custom.disk.steps, self.cpu.bus.custom.disk.step_count, speed);
+            self.cpu.bus.custom.paula.pace = pace;
             busy += monotonic_ns() - begin;
             if k < slices {
                 screen.wait_until(start + (finish - start) * k / slices);
@@ -188,7 +192,8 @@ impl Machine {
                 if pacer.locked {
                     speed = speed * f64(period) / mean;
                 }
-                busy += self.run_slices(&mut screen, goal, pacer.part(), last + period - margin, speed);
+                busy += self.run_slices(&mut screen, goal, pacer.part(),
+                                        pacer.hurry() ? 0 : last + period - margin, speed);
             }
             let begin: i64 = monotonic_ns();
             screen.draw(self.paused ? 1.0 : pacer.weight());
@@ -196,12 +201,19 @@ impl Machine {
             screen.present();
             var now: i64 = monotonic_ns();
             if screen.visible() {
+                let rate: f64 = pacer.refresh;
                 pacer.measure(now, lock);
+                if pacer.refresh != rate {
+                    margin = 3000000;
+                    mean = 1000000000.0 / pacer.refresh;
+                }
                 let missed: i64 = (now - last + period / 2) / period - 1;
                 if missed > 0 && missed < 4 {
                     pacer.missed(missed);
                     // Start drawing earlier.
                     margin = margin < period ? margin + 250000 : margin;
+                } else if margin > 3000000 {
+                    margin -= 1000;
                 }
             } else {
                 // Presenting does not wait for a covered window.
@@ -209,11 +221,13 @@ impl Machine {
                 screen.wait_until(last + period);
                 now = monotonic_ns();
             }
-            if now - last < period * 4 {
-                mean += (f64(now - last) - mean) / 32.0;
+            // Without a display to wait for, keep the average rate exact. Waking up a little
+            // late does not make the next refresh later.
+            let next: i64 = !screen.visible() && now - last < period * 2 ? last + period : now;
+            if next - last < period * 4 {
+                mean += (f64(next - last) - mean) / 32.0;
             }
-            // Without a display to wait for, keep the average rate exact.
-            last = !screen.visible() && now - last < period * 2 ? last + period : now;
+            last = next;
             refreshes += 1;
             if stats && now - since >= 1000000000 {
                 let seconds: f64 = f64(now - since) / 1000000000.0;

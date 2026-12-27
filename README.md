@@ -4,7 +4,7 @@ Amiga 500 emulator made in Mla(ng)
 For macOS on Apple Silicon. Implemented so far:
 
 - complete 68000 interpreter with cycle and bus timing
-- A500 memory map with chip RAM, optional slow RAM and Kickstart ROM
+- A500 memory map with 512 KB of chip RAM, a 512 KB memory expansion and Kickstart ROM
 - both CIAs: timers, event counters and interrupts
 - interrupt controller, PAL raster beam, and CPU waits for DMA
 - copper and bitplane display: low and high resolution, interlace, HAM, half-brite and
@@ -43,9 +43,16 @@ build/mla500 --help                 # all options
 ```
 
 Kickstart is copyrighted and not included: supply your own 256 KB or 512 KB image. Git
-ignores `roms/` and `adfs/`. `--df1` to `--df3` connect external
-drives with a disk, and `--drives 2` connects an empty one. To change the disk in DF0, drop an ADF
-file on the window or use `mla500cli`.
+ignores `roms/` and `adfs/`. Many games need the memory expansion; `--no-slow-ram` leaves it out.
+
+Games on several disks ask for the next one. Wait until loading stops, then change it:
+
+```sh
+build/mla500cli insert df0 adfs/disk2.adf
+```
+
+`--df1` to `--df3` connect external drives with a disk, and `--drives 2` connects an empty one. An
+ADF file dropped on the window goes into DF0.
 
 ### Keys, mouse and joystick
 
@@ -93,6 +100,9 @@ for both programs.
   means less delay, larger is safer on a busy computer.
 - `mla500cli set volume 50`, `set stereo 100` and `channel 2 0` (silences one of the channels
   0 to 3) work while the machine runs.
+- You can hear the floppy drives: every head step, the motor, and disks going in and out.
+  `--drive-sound off`, or `mla500cli drive-sound off` while it runs, makes them silent; a number
+  from 0 to 100 sets their level. `on` is 50.
 - With `--sync display`, music plays 20% faster on a 60 Hz display, like PAL games on an NTSC
   Amiga, but at its true pitch.
 - `--stats` shows how much sound is waiting and whether there were gaps.

@@ -106,3 +106,25 @@ fn test_work_is_spread_over_the_refreshes() -> void {
     let run: f64 = f64(done) + q.part();
     expect_true(run > 499.1 && run < 499.3);
 }
+
+#[test]
+fn test_full_speed_returns_after_a_slowdown() -> void {
+    var p: Pacer = Pacer::new(120.0, true);
+    var now: i64 = 1000000000;
+    var n: i64 = 0;
+    while n < 130 {
+        p.measure(now, true);
+        now += 15400000;
+        n += 1;
+    }
+    expect_true(p.refresh < 66.0);
+    // The display is fast again, but only pictures drawn at once show it.
+    n = 0;
+    while n < 300 {
+        p.measure(now, true);
+        now += p.hurry() || p.refresh > 100.0 ? 8333333 : 15400000;
+        n += 1;
+    }
+    near(120.0, p.refresh);
+    expect_eq_i64(2, p.repeats);
+}

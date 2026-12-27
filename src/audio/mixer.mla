@@ -22,12 +22,11 @@ extern fn dlsym(handle: i64, name: str8) -> ptr<u8>;
 extern fn atomic_i64_new(initial: i64) -> i64;
 extern fn atomic_i64_load(raw: i64) -> i64;
 extern fn atomic_i64_store(raw: i64, value: i64) -> i64;
-extern fn exp(x: f64) -> f64;
-extern fn tan(x: f64) -> f64;
 
 /// State shared with the audio thread: 64 numbers of 8 bytes.
 /// 0 address of the ring, 1-4 atomics: frames written, frames read, gaps, lowest fill;
-/// 8-11 channel levels, 12 volume, 13 stereo separation;
+/// 8-11 channel levels, 12 volume, 13 stereo separation, 14 level of the drive sounds, 15 last
+/// frame of them;
 /// 16-20 last frame, 21-23 filter coefficients, 24-28 of the LED filter, 32-47 filter memory.
 pub struct Mixer {
     var state: ptr<i64>;
@@ -41,7 +40,7 @@ impl Mixer {
     pub fn power_on(self: &mut Self) -> void {
         unsafe {
             self.state = ptr_from_address<i64>(ptr_address(alloc_bytes(512)));
-            self.state[0] = i64(ptr_address(alloc_bytes(Mixer::ring_frames() * 5 * 4)));
+            self.state[0] = i64(ptr_address(alloc_bytes(Mixer::ring_frames() * 6 * 4)));
             var k: i64 = 1;
             while k < 5 {
                 self.state[k] = atomic_i64_new(k == 4 ? Mixer::ring_frames() : 0);
@@ -76,6 +75,11 @@ impl Mixer {
         self.set(13, amount);
     }
 
+    /// @brief Loudness of the floppy drives. 0 switches their sound off.
+    pub fn set_drives(self: &mut Self, level: f64) -> void {
+        self.set(14, level);
+    }
+
     fn load(state: ptr<i64>, slot: i64) -> i64 {
         unsafe {
             return atomic_i64_load(state[slot]);
@@ -106,20 +110,22 @@ impl Mixer {
         return lowest;
     }
 
-    /// @brief Queue `count` frames from Paula's ring of 8192, starting at frame `first`.
-    pub fn write(self: &mut Self, frames: ptr<f32>, first: i64, count: i64) -> void {
+    /// @brief Queue `count` frames from Paula's ring of 8192, starting at frame `first`,
+    /// together with the same number of frames of drive sound.
+    pub fn write(self: &mut Self, frames: ptr<f32>, first: i64, count: i64, drives: ptr<f32>) -> void {
         let at: i64 = Mixer::load(self.state, 1);
         unsafe {
             let ring: ptr<f32> = ptr_from_address<f32>(u64(self.state[0]));
             var k: i64 = 0;
             while k < count {
                 let from: i64 = ((first + k) & 8191) * 5;
-                let to: i64 = ((at + k) & 16383) * 5;
+                let to: i64 = ((at + k) & 16383) * 6;
                 var part: i64 = 0;
                 while part < 5 {
                     ring[to + part] = frames[from + part];
                     part += 1;
                 }
+                ring[to + 5] = drives[k];
                 k += 1;
             }
         }
@@ -156,10 +162,10 @@ impl Mixer {
         unsafe {
             let d: ptr<f64> = ptr_from_address<f64>(address);
             // Low-pass filter of 360 ohm and 0.1 uF, and the coupling capacitors.
-            d[21] = 1.0 - exp(-6.283185307 * 4421.0 / rate);
-            d[22] = 1.0 - exp(-6.283185307 * 5.2 / rate);
+            d[21] = 1.0 - Maths::exp(-6.283185307 * 4421.0 / rate);
+            d[22] = 1.0 - Maths::exp(-6.283185307 * 5.2 / rate);
             // LED filter: two poles at 3.09 kHz.
-            let w: f64 = tan(3.141592654 * 3090.0 / rate);
+            let w: f64 = Maths::tan(3.141592654 * 3090.0 / rate);
             let norm: f64 = 1.0 / (1.0 + w / 0.66 + w * w);
             d[24] = w * w * norm;
             d[25] = 2.0 * (w * w - 1.0) * norm;
@@ -222,19 +228,24 @@ impl Mixer {
             while k < i64(frames) {
                 // In a gap the last frame stays, and the coupling filter fades it out.
                 if read < write {
-                    let at: i64 = (read & 16383) * 5;
+                    let at: i64 = (read & 16383) * 6;
                     var part: i64 = 0;
                     while part < 5 {
                         d[16 + part] = f64(ring[at + part]);
                         part += 1;
                     }
+                    d[15] = f64(ring[at + 5]);
                     read += 1;
+                } else {
+                    d[15] = d[15] * 0.99;
                 }
                 let left: f64 = d[16] * d[8] + d[19] * d[11];
                 let right: f64 = d[17] * d[9] + d[18] * d[10];
+                // The drives are not part of the Amiga's own output, so no filters.
+                let noise: f64 = d[15] * d[14] * d[12];
                 let led: bool = d[20] > 0.5;
-                out[k * 2] = f32(Mixer::filter(d, 32, left * near + right * far, led));
-                out[k * 2 + 1] = f32(Mixer::filter(d, 40, right * near + left * far, led));
+                out[k * 2] = f32(Mixer::filter(d, 32, left * near + right * far, led) + noise);
+                out[k * 2 + 1] = f32(Mixer::filter(d, 40, right * near + left * far, led) + noise);
                 k += 1;
             }
             Mixer::store(state, 2, read);

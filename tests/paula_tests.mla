@@ -9,6 +9,9 @@ mod amiga::bus;
 mod amiga::custom;
 mod amiga::paula;
 mod audio::mixer;
+mod audio::drive;
+mod amiga::sys;
+mod amiga::floppy;
 use std::testing::*;
 use std::audio::PcmBlock;
 use std::audio::controller::*;
@@ -16,6 +19,9 @@ use amiga::bus::*;
 use amiga::custom::*;
 use amiga::paula::*;
 use audio::mixer::*;
+use audio::drive::*;
+use amiga::sys::*;
+use amiga::floppy::*;
 
 fn near(expected: f64, actual: f64, within: f64) -> void {
     if actual < expected - within || actual > expected + within {
@@ -180,7 +186,9 @@ fn play_block(m: &mut Mixer, c: AudioController, block: PcmBlock, channel: i64, 
             k += 1;
         }
     }
-    m.write(p.frames, 0, 2048);
+    unsafe {
+        m.write(p.frames, 0, 2048, ptr_from_address<f32>(ptr_address(alloc_bytes(8192))));
+    }
     c.process(block, 2048);
     var sum: f64 = 0.0;
     k = 1024;
@@ -225,4 +233,56 @@ fn test_four_channel_processor() -> void {
     expect_eq_i64(0, c.processor_errors());
     c.close();
     block.close();
+}
+
+// Loudest of the next `count` frames of drive sound.
+fn listen(d: &mut DriveSound, disk: &Floppy, first: i64, count: i64) -> f64 {
+    d.watch(disk.motors(), disk.disks(), disk.changes());
+    d.play(first, count, disk.steps, disk.step_count);
+    var peak: f64 = 0.0;
+    var k: i64 = 0;
+    unsafe {
+        while k < count {
+            let value: f64 = f64(d.out[k]);
+            peak = value > peak ? value : -value > peak ? -value : peak;
+            k += 1;
+        }
+    }
+    return peak;
+}
+
+#[test]
+fn test_drive_sounds() -> void {
+    var b: Bus = Bus::amiga(false);
+    var d: DriveSound {};
+    d.power_on(48000.0);
+    near(0.0, listen(&mut d, &b.custom.disk, 0, 4800), 0.0);
+    // Select DF0 and step inwards at frame 6000: silence, then a click that fades.
+    b.poke16(0xBFD100u32, 0xFF00u32);
+    b.poke16(0xBFD300u32, 0xFF00u32);
+    b.custom.paula.made = 6000;
+    b.poke16(0xBFD100u32, 0xF400u32);
+    b.poke16(0xBFD100u32, 0xF500u32);
+    expect_eq_i64(1, b.custom.disk.step_count);
+    near(0.0, listen(&mut d, &b.custom.disk, 4800, 1200), 0.0);
+    let click: f64 = listen(&mut d, &b.custom.disk, 6000, 480);
+    expect_true(click > 0.15 && click < 1.0);
+    listen(&mut d, &b.custom.disk, 6480, 8000);
+    expect_true(listen(&mut d, &b.custom.disk, 14480, 480) < 0.001);
+    // The motor hums until it is switched off.
+    b.poke16(0xBFD100u32, 0x7F00u32);
+    b.poke16(0xBFD100u32, 0x7700u32);
+    expect_eq_i64(1, b.custom.disk.motors());
+    listen(&mut d, &b.custom.disk, 15000, 8000);
+    listen(&mut d, &b.custom.disk, 23000, 8000);
+    let hum: f64 = listen(&mut d, &b.custom.disk, 31000, 4800);
+    expect_true(hum > 0.005 && hum < click);
+    b.poke16(0xBFD100u32, 0xFF00u32);
+    b.poke16(0xBFD100u32, 0xF700u32);
+    var k: i64 = 0;
+    while k < 8 {
+        listen(&mut d, &b.custom.disk, 40000 + k * 8000, 8000);
+        k += 1;
+    }
+    expect_true(listen(&mut d, &b.custom.disk, 104000, 480) < 0.001);
 }

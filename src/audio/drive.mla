@@ -1,0 +1,148 @@
+/// \file drive.mla
+/// \brief The noises of the floppy drives: head steps, motor, and disks going in and out.
+///
+/// Everything is synthesized. Mechanical parts are damped resonators that ring when they are
+/// hit; the motor is filtered noise and a faint tone that pulse with the turning disk.
+
+mod amiga::sys;
+use amiga::sys::*;
+
+pub struct DriveSound {
+    var rate: f64;
+    // Four resonators of five numbers: two coefficients, input scale and two past outputs.
+    var parts: ptr<f64>;
+    // One number for each frame made by `play`.
+    var out: ptr<f32>;
+    // Head steps and disk changes heard so far.
+    var steps: i64;
+    var changes: i64;
+    var disks: i64;
+    var started: bool;
+    // Motor loudness and what it moves to, the turn of the disk, and scraping noise.
+    var motor: f64;
+    var wanted: f64;
+    var turn: f64;
+    var tone: f64;
+    var scrape: f64;
+    var low: f64;
+    var seed: u32;
+};
+
+impl DriveSound {
+    pub fn power_on(self: &mut Self, rate: f64) -> void {
+        self.rate = rate;
+        self.parts = DriveSound::numbers(20);
+        unsafe {
+            self.out = ptr_from_address<f32>(ptr_address(alloc_bytes(8192 * 4)));
+        }
+        self.seed = 0x1234567u32;
+        // Frequency and time to fade: the case, the head carriage, its stop, the rail.
+        self.tune(0, 75.0, 0.030);
+        self.tune(1, 165.0, 0.011);
+        self.tune(2, 880.0, 0.005);
+        self.tune(3, 2500.0, 0.0025);
+    }
+
+    fn numbers(count: i64) -> ptr<f64> {
+        unsafe {
+            return ptr_from_address<f64>(ptr_address(alloc_bytes(count * 8)));
+        }
+    }
+
+    fn tune(self: &mut Self, n: i64, pitch: f64, fade: f64) -> void {
+        let w: f64 = 6.283185307 * pitch / self.rate;
+        let r: f64 = Maths::exp(-1.0 / (fade * self.rate));
+        unsafe {
+            self.parts[n * 5] = 2.0 * r * Maths::sin(w + 1.570796327);
+            self.parts[n * 5 + 1] = -r * r;
+            self.parts[n * 5 + 2] = Maths::sin(w);
+        }
+    }
+
+    fn hit(self: &mut Self, n: i64, strength: f64) -> void {
+        unsafe {
+            self.parts[n * 5 + 3] = self.parts[n * 5 + 3] + strength * self.parts[n * 5 + 2];
+        }
+    }
+
+    fn step(self: &mut Self, stopped: bool) -> void {
+        let force: f64 = stopped ? 1.6 : 1.0;
+        self.hit(0, stopped ? 0.2 : 0.05);
+        self.hit(1, 0.28 * force);
+        self.hit(2, 0.16 * force);
+        self.hit(3, 0.08 * force);
+        self.scrape += 0.10 * force;
+    }
+
+    fn noise(self: &mut Self) -> f64 {
+        self.seed = self.seed ^ (self.seed << 13);
+        self.seed = self.seed ^ (self.seed >> 17);
+        self.seed = self.seed ^ (self.seed << 5);
+        return f64(self.seed & 0xFFFFu32) / 32768.0 - 1.0;
+    }
+
+    fn ring(self: &mut Self) -> f64 {
+        var sum: f64 = 0.0;
+        var n: i64 = 0;
+        unsafe {
+            while n < 20 {
+                let now: f64 = self.parts[n + 3];
+                sum += now;
+                self.parts[n + 3] = self.parts[n] * now + self.parts[n + 1] * self.parts[n + 4];
+                self.parts[n + 4] = now;
+                n += 5;
+            }
+        }
+        return sum;
+    }
+
+    /// @brief What the drives are doing: motors running, disks in the drives, and how often
+    /// a disk was changed.
+    pub fn watch(self: &mut Self, motors: i64, disks: i64, changes: i64) -> void {
+        self.wanted = motors == 0 ? 0.0 : disks == 0 ? 0.6 : 1.0;
+        if self.started && changes != self.changes {
+            // A disk going in lands harder than one that comes out.
+            let force: f64 = disks >= self.disks ? 1.0 : 0.6;
+            self.hit(0, 0.6 * force);
+            self.hit(1, 0.4 * force);
+            self.hit(2, 0.2 * force);
+            self.scrape += 0.25;
+        }
+        self.started = true;
+        self.changes = changes;
+        self.disks = disks;
+    }
+
+    /// @brief Make `count` frames from frame `first` on. `events` is the ring of head steps
+    /// kept by the drives, and `steps` how many there have been.
+    pub fn play(self: &mut Self, first: i64, count: i64, events: ptr<i64>, steps: i64) -> void {
+        let fade: f64 = Maths::exp(-1.0 / (0.004 * self.rate));
+        var k: i64 = 0;
+        while k < count {
+            unsafe {
+                while self.steps < steps && events[self.steps & 63] >> 1 <= first + k {
+                    if self.steps + 64 > steps {
+                        self.step((events[self.steps & 63] & 1) != 0);
+                    }
+                    self.steps += 1;
+                }
+            }
+            // The motor takes about a third of a second to start and to stop.
+            self.motor += (self.wanted - self.motor) * 8.0 / self.rate;
+            self.turn += 5.0 / self.rate;
+            self.tone += 152.0 / self.rate;
+            self.turn -= self.turn >= 1.0 ? 1.0 : 0.0;
+            self.tone -= self.tone >= 1.0 ? 1.0 : 0.0;
+            let rough: f64 = self.noise();
+            self.low += (rough - self.low) * 0.06;
+            let pulse: f64 = 0.75 + 0.25 * Maths::sin(6.283185307 * self.turn);
+            let motor: f64 = self.motor * (self.low * 0.10 * pulse + Maths::sin(6.283185307 * self.tone) * 0.012);
+            let sound: f64 = self.ring() + rough * self.scrape + motor;
+            self.scrape = self.scrape * fade;
+            unsafe {
+                self.out[k] = f32(sound);
+            }
+            k += 1;
+        }
+    }
+}

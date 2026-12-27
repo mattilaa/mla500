@@ -12,16 +12,19 @@ mod std::strbuf;
 mod std::audio::controller;
 mod amiga::sys;
 mod audio::mixer;
+mod audio::drive;
 use std::audio::default_output_device_id;
 use std::audio::controller::*;
 use std::strbuf::len;
 use amiga::sys::*;
 use audio::mixer::*;
+use audio::drive::*;
 
 pub struct Sound {
     var device: AudioController;
     var on: bool;
     var mixer: Mixer;
+    var drives: DriveSound;
     var buffer: i64;
     var rate: f64;
     // Frames that should be left over, and the correction of Paula's speed.
@@ -45,6 +48,7 @@ pub struct Sound {
 impl Sound {
     pub fn power_on(self: &mut Self) -> void {
         self.mixer.power_on();
+        self.drives.power_on(48000.0);
         self.reserve = 32;
         self.smallest = 32;
         self.buffer = 64;
@@ -72,6 +76,7 @@ impl Sound {
             midi: AudioMidiEvent { channel: 0, note: 0, velocity: 0 }, source: 0, frame: -1, sample: 0, gain: 1.0 };
         self.device.post(gain, 0);
         self.rate = f64(self.device.sample_rate());
+        self.drives.power_on(self.rate);
         if self.device.start() != 0 {
             self.device.close();
             return "the output device does not start";
@@ -112,10 +117,12 @@ impl Sound {
         self.clock = clock;
     }
 
-    /// @brief Queue what Paula has played since the last call: its ring and its number of
-    /// frames made so far. Returns the pace for Paula in a machine that runs at `speed`
+    /// @brief Queue what Paula has played since the last call, given its ring and its number
+    /// of frames made so far, with the sound of the
+    /// drives, given their ring of head steps and the number of those. Returns the pace for Paula in a machine that runs at `speed`
     /// times the speed of a real one.
-    pub fn feed(self: &mut Self, frames: ptr<f32>, made: i64, speed: f64) -> i64 {
+    pub fn feed(self: &mut Self, frames: ptr<f32>, made: i64, steps: ptr<i64>, step_count: i64,
+                speed: f64) -> i64 {
         let count: i64 = made - self.taken;
         let first: i64 = self.taken;
         self.taken = made;
@@ -127,7 +134,8 @@ impl Sound {
             let resumed: bool = now - self.last_feed > 40000000;
             self.last_feed = now;
             if count <= 8192 && self.mixer.fill() < 4096 {
-                self.mixer.write(frames, first, count);
+                self.drives.play(first, count, steps, step_count);
+                self.mixer.write(frames, first, count, self.drives.out);
             }
             let fill: i64 = self.mixer.fill();
             self.longest = fill > self.longest ? fill : self.longest;

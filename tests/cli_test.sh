@@ -68,6 +68,10 @@ works set brightness 120
 works set volume 50
 expect "from 0 to 100" set stereo 101
 works channel 3 0
+works drive-sound off
+works drive-sound on
+works drive-sound 30
+expect "on, off" drive-sound loud
 expect "channel 0-3" channel 4 0
 works screenshot "$dir/shot.png"
 [ "$(head -c 4 "$dir/shot.png" | tail -c 3)" = PNG ] || fail "no screenshot"

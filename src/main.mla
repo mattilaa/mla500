@@ -60,7 +60,7 @@ fn main(argc: i32, args: list<str8>) -> i32 {
     ap.option("socket", "", "Where to listen for mla500cli, or none", "");
     ap.flag("headless", "", "Run without a window, controlled by mla500cli");
     ap.flag("demo", "", "Run the built-in scrolling demo instead of a ROM");
-    ap.flag("slow-ram", "", "Fit 512 KB of slow RAM at C00000");
+    ap.flag("no-slow-ram", "", "Leave out the 512 KB memory expansion (A501), which many games need");
     ap.option("sync", "", "display: one Amiga frame per 60 Hz refresh, 20% faster than PAL; pal: original speed, blended", "display");
     ap.flag("fullscreen", "", "Start in full screen");
     ap.option("filter", "", "crt (tube TV), smooth (rounded edges), sharp or raw", "crt");
@@ -74,6 +74,7 @@ fn main(argc: i32, args: list<str8>) -> i32 {
     ap.option("mouse-speed", "", "Mouse speed, 10-400", "100");
     ap.option("volume", "", "Sound volume, 0-100", "100");
     ap.option("stereo", "", "Separation of left and right: 100 as on an A500, 0 mono", "70");
+    ap.option("drive-sound", "", "Sound of the floppy drives: on, off or a level from 0 to 100", "on");
     ap.option("audio-buffer", "", "Core Audio HAL buffer in frames, 16-2048. Smaller means less delay", "64");
     ap.flag("no-sound", "", "Do not open the sound output");
     ap.flag("arrows", "", "Use the arrow keys as a joystick, with right Alt or right Ctrl to fire");
@@ -127,6 +128,10 @@ fn main(argc: i32, args: list<str8>) -> i32 {
     if volume < 0 || stereo < 0 {
         options.problem = "--volume and --stereo must be whole numbers from 0 to 100";
     }
+    let drive_sound: i64 = level(r.get("drive-sound"), 50);
+    if drive_sound < 0 {
+        options.problem = "--drive-sound must be on, off or a whole number from 0 to 100";
+    }
     if audio_buffer < 16 {
         options.problem = "--audio-buffer must be a whole number from 16 to 2048";
     }
@@ -139,7 +144,7 @@ fn main(argc: i32, args: list<str8>) -> i32 {
         eprintln!("error: --rom FILE or --demo is required (see --help)");
         return 2;
     }
-    var bus: Bus = Bus::amiga(r.flag("slow-ram"));
+    var bus: Bus = Bus::amiga(!r.flag("no-slow-ram"));
     if r.flag("demo") {
         Demo::install(&mut bus);
     } else {
@@ -183,6 +188,7 @@ fn main(argc: i32, args: list<str8>) -> i32 {
     m.sound.power_on();
     m.sound.mixer.set_volume(f64(volume) / 100.0);
     m.sound.mixer.set_separation(f64(stereo) / 100.0);
+    m.sound.mixer.set_drives(f64(drive_sound) / 100.0);
     if !r.flag("no-sound") {
         let problem: str8 = m.sound.open(audio_buffer);
         if len(problem) > 0 {

@@ -349,6 +349,7 @@ impl Bus {
             self.sync_cias();
             if high && (addr & 0x2000u32) == 0u32 {
                 self.cia_b.write(reg, value >> 8);
+                self.custom.disk.now = self.custom.paula.made;
                 self.custom.disk.control(self.cia_b.port(1));
             }
             if low && (addr & 0x1000u32) == 0u32 {
