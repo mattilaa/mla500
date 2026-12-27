@@ -1,0 +1,40 @@
+name: Build and Test
+
+# Pull requests and main only: a branch with an open pull request would otherwise
+# run twice per push.
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: macOS arm64
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install dependencies
+        run: brew install ninja llvm z3 zstd openssl@3
+
+      - name: Configure
+        run: cmake -S . -B build -G Ninja
+
+      # Includes downloading and compiling the pinned mlang.
+      - name: Build
+        run: cmake --build build --parallel
+
+      - name: Test
+        run: ctest --test-dir build --output-on-failure --no-tests=error -j "$(sysctl -n hw.ncpu)"

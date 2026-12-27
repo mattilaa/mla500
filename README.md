@@ -40,7 +40,8 @@ build/cpu_bench                                      # speed relative to an A500
 
 The CPU is checked against
 [SingleStepTests/m68000](https://github.com/SingleStepTests/m68000): 317,500 cases,
-comparing registers, memory, cycle counts and every bus access in order.
+comparing registers, memory, cycle counts and every bus access in order. GitHub Actions
+builds and tests every pull request and `main`.
 
 ## Layout
 
