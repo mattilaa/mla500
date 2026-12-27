@@ -6,6 +6,8 @@ Amiga 500 emulator for macOS on Apple Silicon, written in mlang and built with C
 - Use the [mla500-commit skill](.agents/skills/mla500-commit/SKILL.md) for every commit: a
   concise subject, then a bulleted list of the changes. Never mention Claude or any other AI
   assistant in commit messages or pull requests, including `Co-Authored-By` trailers.
+- Use the [mla500-merge skill](.agents/skills/mla500-merge/SKILL.md) to merge a branch into
+  `main` when the maintainer asks. Merging never makes a release.
 - Use the [mla500-release skill](.agents/skills/mla500-release/SKILL.md) for a patch or release,
   and only when the maintainer asks for one.
 - Build with the mlang release pinned in `subprojects/CMakeLists.txt`, not one from `PATH`.

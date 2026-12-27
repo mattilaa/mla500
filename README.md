@@ -49,3 +49,13 @@ builds and tests every pull request and `main`.
 - `src/m68k/`: 68000 state and exceptions, addressing modes, arithmetic, decoding
 - `tests/`: unit tests, vector runner and benchmark
 - `subprojects/`: downloaded dependencies (not committed)
+
+## Contributing
+
+[AGENTS.md](AGENTS.md) has the development rules. The workflows for coding agents, which also
+describe the process for people, are in `.agents/skills/`:
+
+- [mla500-commit](.agents/skills/mla500-commit/SKILL.md): commit with a bulleted list of changes
+- [mla500-merge](.agents/skills/mla500-merge/SKILL.md): merge a branch into `main` after CI passes,
+  without making a release
+- [mla500-release](.agents/skills/mla500-release/SKILL.md): publish a patch or release
