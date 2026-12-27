@@ -35,6 +35,9 @@ pub struct Machine {
     var worker: Worker;
     var pacer: Pacer;
     var stopping: bool;
+    // Number of disk changes so far, and the frame of the last one.
+    var changes_seen: i64;
+    var changed_at: i64;
     // Frame that the screen has.
     var uploaded: i64;
     // Time spent running, in ns, for --stats.
@@ -77,7 +80,12 @@ impl Machine {
         self.run_to(frame, u32((place - f64(frame)) * f64(self.cpu.bus.custom.lines_in_frame())));
         let motors: i64 = self.cpu.bus.custom.disk.motors();
         let disks: i64 = self.cpu.bus.custom.disk.disks();
-        self.sound.drives.watch(motors, disks, self.cpu.bus.custom.disk.changes());
+        let changes: i64 = self.cpu.bus.custom.disk.changes();
+        if changes != self.changes_seen {
+            self.changes_seen = changes;
+            self.changed_at = self.cpu.bus.custom.frames;
+        }
+        self.sound.drives.watch(motors, disks, changes);
         let share: f64 = self.sound.feed(self.cpu.bus.custom.paula.frames, self.cpu.bus.custom.paula.made,
             self.cpu.bus.custom.disk.steps, self.cpu.bus.custom.disk.step_count,
             self.pacer.frame_rate() / Pacer::pal_rate());

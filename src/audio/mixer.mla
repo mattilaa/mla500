@@ -74,6 +74,21 @@ impl Mixer {
         self.set(13, amount);
     }
 
+    /// @brief Take the settings of another mixer, given its state, but not its volume: a
+    /// recording stays loud while the speakers are quiet.
+    pub fn match_settings(self: &mut Self, other: ptr<i64>) -> void {
+        unsafe {
+            let from: ptr<f64> = ptr_from_address<f64>(ptr_address(other));
+            var n: i64 = 8;
+            while n < 15 {
+                if n != 12 {
+                    self.set(n, from[n]);
+                }
+                n += 1;
+            }
+        }
+    }
+
     /// @brief Loudness of the floppy drives. 0 switches their sound off.
     pub fn set_drives(self: &mut Self, level: f64) -> void {
         self.set(14, level);

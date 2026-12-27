@@ -45,7 +45,9 @@ build/mla500 --help                 # all options
 Kickstart is copyrighted and not included: supply your own 256 KB or 512 KB image. Git
 ignores `roms/` and `adfs/`. Many games need the memory expansion; `--no-slow-ram` leaves it out.
 
-Games on several disks ask for the next one. Wait until loading stops, then change it:
+Games on several disks ask for the next one. Change it then, and not while a game loads: many run
+whatever they read, and crash with the wrong disk. After a crash the window stays open, and left
+Cmd+R starts the Amiga again.
 
 ```sh
 build/mla500cli insert df0 adfs/disk2.adf
@@ -98,6 +100,9 @@ for both programs.
   does, 0 is mono, and 70 is the default. `--no-sound` turns sound off.
 - `--audio-buffer FRAMES` sets the hardware buffer: 64 frames (1.3 ms) unless changed. Smaller
   means less delay, larger is safer on a busy computer.
+- `--list-audio-devices` lists the sound outputs, and `--audio-device NAME` uses one instead of the
+  system's. Part of the name is enough, or its number. While the machine runs, use
+  `mla500cli audio-devices` and `audio-device NAME`; `audio-device system` goes back.
 - `mla500cli set volume 50`, `set stereo 100` and `channel 2 0` (silences one of the channels
   0 to 3) work while the machine runs.
 - You can hear the floppy drives: every head step, the motor, and disks going in and out.
@@ -112,6 +117,18 @@ for both programs.
 A four-channel processor written in mlang mixes Paula's channels inside the HAL callback of
 `std::audio`. The machine runs on its own thread in steps of a millisecond, by the clock, so its
 sound is made just before it is needed and goes on when the display stalls.
+
+### Recording a game
+
+[BlackHole](https://github.com/ExistentialAudio/BlackHole) passes the sound to a recorder:
+
+```sh
+build/mla500 --rom roms/kick.rom --df0 adfs/disk.adf --audio-device speakers --audio-copy blackhole
+```
+
+Then choose BlackHole as the microphone in the recorder. `--audio-copy` plays the same sound to a
+second output, so you hear the game too. `--volume` changes only what you hear; the copy stays at
+full volume. `mla500cli audio-copy NAME` and `audio-copy off` work while the machine runs.
 
 ### Motion
 

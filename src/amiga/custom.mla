@@ -326,7 +326,7 @@ impl Custom {
         if h == 0u32 {
             self.disk.next_line();
         }
-        if Floppy::byte_at(h) && self.disk.next_byte(u32(self.regs[0x07E / 2])) {
+        if self.disk.turn() && self.disk.next_byte(u32(self.regs[0x07E / 2])) {
             self.request_interrupt(0x1000u32);
         }
     }

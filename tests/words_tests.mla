@@ -41,3 +41,12 @@ fn test_keys() -> void {
     expect_eq_i32(0x33, named_key("c"));
     expect_eq_i32(-1, named_key("nosuchkey"));
 }
+
+#[test]
+fn test_part_of_a_name() -> void {
+    expect_true(has_text("BlackHole 2ch", "blackhole"));
+    expect_true(has_text("BlackHole 2ch", "HOLE 2"));
+    expect_true(has_text("BlackHole 2ch", "2ch"));
+    expect_false(has_text("BlackHole 2ch", "BlackHole 16ch"));
+    expect_false(has_text("", "a"));
+}

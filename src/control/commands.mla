@@ -48,7 +48,7 @@ impl Machine {
     }
 
     fn status(self: &Self, screen: &Screen) -> str8 {
-        var text: str8 = format!("ok\n{}\n", self.paused ? "paused" : "running");
+        var text: str8 = format!("ok\n{}\n", self.cpu.halted ? "crashed, reset to start again" : self.paused ? "paused" : "running");
         var n: i64 = 0;
         while n < 4 {
             let path: str8 = self.cpu.bus.custom.disk.drives[n].path;
@@ -59,7 +59,7 @@ impl Machine {
         let devices: fixedarray<str8, 3> = ["nothing", "mouse", "joystick"];
         text = format!("{}port1: {}\nport2: {}\n", text, devices[i64(self.cpu.bus.custom.input.devices[0])],
                        devices[i64(self.cpu.bus.custom.input.devices[1])]);
-        return format!("{}sync: {}\nfilter: {}\n", text, self.fast ? "60" : "50", Look::filter_name(screen.look.filter));
+        return format!("{}audio: {}\naudio copy: {}\nsync: {}\nfilter: {}\n", text, self.sound.device_text(), self.sound.copy_text(), self.fast ? "60" : "50", Look::filter_name(screen.look.filter));
     }
 
     fn disk_command(self: &mut Self, verb: str8, request: str8) -> str8 {
@@ -306,6 +306,21 @@ impl Machine {
             }
             self.sound.mixer.set_drives(f64(percent) / 100.0);
             return "ok";
+        }
+        if same_text(verb, "audio-devices") {
+            return format!("ok\n{}", Sound::list_devices());
+        }
+        if same_text(verb, "audio-copy") {
+            let trouble: str8 = self.sound.choose_copy(word(request, 1));
+            return len(trouble) > 0 ? format!("error: {}", trouble) : "ok";
+        }
+        if same_text(verb, "audio-device") {
+            var problem: str8 = self.sound.choose(word(request, 1));
+            if len(problem) == 0 && self.sound.on {
+                problem = self.sound.reopen();
+                self.cpu.bus.custom.paula.set_rate(self.sound.rate);
+            }
+            return len(problem) > 0 ? format!("error: {}", problem) : "ok";
         }
         if same_text(verb, "channel") {
             let channel: i64 = whole_number(word(request, 1), 0, 3);
