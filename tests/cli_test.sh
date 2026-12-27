@@ -66,6 +66,9 @@ expect "filter: raw" status
 expect "scanlines" set glow 101
 works set brightness 120
 works set volume 50
+works audio-devices
+works audio-device system
+expect "no output device" audio-device "no such device"
 expect "from 0 to 100" set stereo 101
 works channel 3 0
 works sync 60

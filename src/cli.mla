@@ -53,6 +53,8 @@ Sound
   set volume LEVEL           0 to 100
   set stereo LEVEL           100 separates left and right as an A500 does, 0 is mono
   drive-sound on|off|LEVEL   the floppy drives: head steps, motor, disks going in and out
+  audio-devices              list the sound outputs
+  audio-device NAME          use one: its number, name or part of it, or system
   channel NUMBER LEVEL       level of one of the four channels, 0 to 3: 0 silences it
 
 Picture

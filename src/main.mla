@@ -76,6 +76,8 @@ fn main(argc: i32, args: list<str8>) -> i32 {
     ap.option("volume", "", "Sound volume, 0-100", "100");
     ap.option("stereo", "", "Separation of left and right: 100 as on an A500, 0 mono", "70");
     ap.option("drive-sound", "", "Sound of the floppy drives: on, off or a level from 0 to 100", "on");
+    ap.option("audio-device", "", "Sound output: a number or name from --list-audio-devices, or part of the name", "system");
+    ap.flag("list-audio-devices", "", "List the sound outputs");
     ap.option("audio-buffer", "", "Core Audio HAL buffer in frames, 16-2048. Smaller means less delay", "64");
     ap.flag("no-sound", "", "Do not open the sound output");
     ap.flag("arrows", "", "Use the arrow keys as a joystick, with right Alt or right Ctrl to fire");
@@ -93,6 +95,10 @@ fn main(argc: i32, args: list<str8>) -> i32 {
     if r.has_error() {
         eprintln!("error: {}", r.error());
         return 2;
+    }
+    if r.flag("list-audio-devices") {
+        print!("{}", Sound::list_devices());
+        return 0;
     }
     if r.flag("version") {
         println!("mla500 0.1.0");
@@ -192,6 +198,11 @@ fn main(argc: i32, args: list<str8>) -> i32 {
     m.sound.mixer.set_separation(f64(stereo) / 100.0);
     m.sound.mixer.set_drives(f64(drive_sound) / 100.0);
     if !r.flag("no-sound") {
+        let unknown: str8 = m.sound.choose(r.get("audio-device"));
+        if len(unknown) > 0 {
+            eprintln!("error: {}", unknown);
+            return 2;
+        }
         let problem: str8 = m.sound.open(audio_buffer);
         if len(problem) > 0 {
             eprintln!("warning: no sound: {}", problem);

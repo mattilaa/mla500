@@ -172,6 +172,7 @@ impl Machine {
             return 1;
         }
         self.cpu.bus.custom.paula.set_rate(self.sound.rate);
+        var rate_used: f64 = self.sound.rate;
         self.pacer = Pacer::new(screen.refresh_rate(), self.fast);
         self.worker.prepare();
         self.uploaded = -1;
@@ -207,6 +208,11 @@ impl Machine {
                     margin = 3000000;
                 }
                 self.sound.check_device();
+                if self.sound.rate != rate_used {
+                    // Devices differ in sound frames per second.
+                    rate_used = self.sound.rate;
+                    self.cpu.bus.custom.paula.set_rate(rate_used);
+                }
             }
             let period: i64 = i64(self.pacer.period);
             let beat: i64 = self.pacer.beat == 0.0 ? last : i64(self.pacer.beat);

@@ -37,6 +37,26 @@ pub fn level(text: str8, normal: i64) -> i64 {
     return same_text(text, "off") ? 0 : same_text(text, "on") ? normal : whole_number(text, 0, 100);
 }
 
+fn small_letter(code: i64) -> i64 {
+    return code >= 65 && code <= 90 ? code + 32 : code;
+}
+
+/// @brief True if `part` occurs in `text`, in capital or small letters.
+pub fn has_text(text: str8, part: str8) -> bool {
+    var from: i64 = 0;
+    while from + len(part) <= len(text) {
+        var k: i64 = 0;
+        while k < len(part) && small_letter(i64(byte_at(text, from + k))) == small_letter(i64(byte_at(part, k))) {
+            k += 1;
+        }
+        if k == len(part) {
+            return true;
+        }
+        from += 1;
+    }
+    return false;
+}
+
 /// @brief 50 or 60, or -1 if the text is neither. The first names were pal and display.
 pub fn sync_mode(text: str8) -> i64 {
     return same_text(text, "50") || same_text(text, "pal") ? 50

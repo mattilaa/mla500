@@ -14,15 +14,21 @@ mod std::audio::controller;
 mod amiga::sys;
 mod audio::mixer;
 mod audio::drive;
+mod control::words;
 use std::audio::default_output_device_id;
+use std::audio::output_device_count;
+use std::audio::output_device_name;
 use std::audio::controller::*;
 use std::strbuf::len;
 use amiga::sys::*;
 use audio::mixer::*;
 use audio::drive::*;
+use control::words::*;
 
 pub struct Sound {
     var device: AudioController;
+    // Name of the output device to use, or "" to follow the system's.
+    var chosen: str8;
     var on: bool;
     var mixer: Mixer;
     // Lowest and highest share of the last second, for the report.
@@ -55,12 +61,70 @@ pub struct Sound {
 
 impl Sound {
     pub fn power_on(self: &mut Self) -> void {
+        self.chosen = "";
         self.mixer.power_on();
         self.drives.power_on(48000.0);
         self.reserve = 64;
         self.smallest = 64;
         self.buffer = 64;
         self.rate = 48000.0;
+    }
+
+    /// @brief One line for each output device: its number and name.
+    pub fn list_devices() -> str8 {
+        var text: str8 = "";
+        var n: i64 = 0;
+        while n < output_device_count() {
+            text = format!("{}{}  {}{}\n", text, n, output_device_name(n),
+                           n == default_output_device_id() ? " (system output)" : "");
+            n += 1;
+        }
+        return text;
+    }
+
+    /// @brief Number of the device with this name, or the first with this in its name, or -1.
+    /// `wanted` can also be the number itself.
+    pub fn find_device(wanted: str8) -> i64 {
+        let count: i64 = output_device_count();
+        var found: i64 = -1;
+        var n: i64 = count - 1;
+        while n >= 0 {
+            let name: str8 = output_device_name(n);
+            if same_text(name, wanted) {
+                return n;
+            }
+            found = has_text(name, wanted) ? n : found;
+            n -= 1;
+        }
+        let number: i64 = whole_number(wanted, 0, count - 1);
+        return number >= 0 ? number : found;
+    }
+
+    /// @brief Choose a device by name, part of it or number; "system" follows the system's.
+    /// Numbers can change, so the name is kept. Returns an error message or "".
+    pub fn choose(self: &mut Self, wanted: str8) -> str8 {
+        if same_text(wanted, "system") {
+            self.chosen = "";
+            return "";
+        }
+        let id: i64 = len(wanted) > 0 ? Sound::find_device(wanted) : -1;
+        if id < 0 {
+            return format!("there is no output device {}. These are:\n{}", wanted, Sound::list_devices());
+        }
+        self.chosen = format!("{}", output_device_name(id));
+        return "";
+    }
+
+    /// @brief Name of the device in use.
+    pub fn device_text(self: &Self) -> str8 {
+        return !self.on ? "none" : len(self.chosen) > 0 ? self.chosen
+            : format!("{} (system output)", output_device_name(self.device_id));
+    }
+
+    /// @brief Change to the chosen device while running.
+    pub fn reopen(self: &mut Self) -> str8 {
+        self.close();
+        return self.open(self.buffer);
     }
 
     /// @brief Open the default output with a hardware buffer of `frames`. Returns an error
@@ -71,7 +135,11 @@ impl Sound {
             return "the audio processor is missing";
         }
         self.device_id = default_output_device_id();
-        let opened: result<AudioController, str8> = AudioController::open(-1, frames);
+        let id: i64 = len(self.chosen) > 0 ? Sound::find_device(self.chosen) : -1;
+        if len(self.chosen) > 0 && id < 0 {
+            return format!("there is no output device {}", self.chosen);
+        }
+        let opened: result<AudioController, str8> = AudioController::open(id, frames);
         if opened.is_err() {
             return opened.unwrap_err();
         }
@@ -115,9 +183,14 @@ impl Sound {
         }
         self.last_look = now;
         let clock: i64 = self.device.frame_clock();
-        if clock == self.clock || default_output_device_id() != self.device_id {
+        if clock == self.clock || (len(self.chosen) == 0 && default_output_device_id() != self.device_id) {
             self.close();
-            let problem: str8 = self.open(self.buffer);
+            var problem: str8 = self.open(self.buffer);
+            if len(problem) > 0 && len(self.chosen) > 0 {
+                eprintln!("warning: {}: {}, so the system's output is used", self.chosen, problem);
+                self.chosen = "";
+                problem = self.open(self.buffer);
+            }
             if len(problem) > 0 {
                 eprintln!("warning: no sound: {}", problem);
             }
