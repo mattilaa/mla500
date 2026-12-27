@@ -1,0 +1,60 @@
+cmake_minimum_required(VERSION 3.24)
+# All native programs are MLang, compiled by the toolchain in subprojects/, so
+# the top-level project needs no CMake language support.
+project(mla500 VERSION 0.1.0 LANGUAGES NONE)
+
+if(NOT CMAKE_HOST_SYSTEM_NAME STREQUAL "Darwin" OR
+   NOT CMAKE_HOST_SYSTEM_PROCESSOR STREQUAL "arm64")
+    message(FATAL_ERROR "mla500 supports macOS on Apple Silicon (arm64) only.")
+endif()
+
+option(MLA500_CPU_VECTORS "Fetch the 68000 single-step test vectors (52 MB)" ON)
+
+add_subdirectory(subprojects)
+
+# ---- MLang programs ---------------------------------------------------------
+#
+# Each compilation writes mlang_commands.json (used by the MLang language server)
+# into its working directory, so every program and test compiles in its own one.
+# The files are merged into ${CMAKE_BINARY_DIR}/mlang_commands.json.
+
+set(MLA500_SRC "${CMAKE_CURRENT_SOURCE_DIR}/src")
+file(GLOB_RECURSE MLA500_SOURCES CONFIGURE_DEPENDS "${MLA500_SRC}/*.mla")
+set(MLA500_MLANG "${CMAKE_COMMAND}" -E env "MLANG_MODULE_PATH=${MLA500_SRC}"
+    "${MLANG_EXECUTABLE}" -Wno-unwrap)
+set(MLA500_DATABASES)
+
+# mla500_program(<name> <entry.mla>) builds ${CMAKE_BINARY_DIR}/<name>.
+function(mla500_program name entry)
+    set(output "${CMAKE_BINARY_DIR}/${name}")
+    set(workdir "${CMAKE_BINARY_DIR}/compile/${name}")
+    file(MAKE_DIRECTORY "${workdir}")
+    add_custom_command(
+        OUTPUT "${output}" "${workdir}/mlang_commands.json"
+        COMMAND ${MLA500_MLANG} -O2 -o "${output}" "${entry}"
+        DEPENDS mlang "${MLANG_EXECUTABLE}" "${entry}" ${MLA500_SOURCES}
+        WORKING_DIRECTORY "${workdir}"
+        COMMENT "Compiling ${name}"
+        VERBATIM)
+    # Named apart from the output file, which would be a cycle with Makefiles.
+    add_custom_target(build-${name} ALL DEPENDS "${output}")
+    set(MLA500_DATABASES ${MLA500_DATABASES} "${workdir}/mlang_commands.json" PARENT_SCOPE)
+    set(MLA500_TARGETS ${MLA500_TARGETS} build-${name} PARENT_SCOPE)
+endfunction()
+
+mla500_program(mla500 "${MLA500_SRC}/main.mla")
+
+enable_testing()
+add_subdirectory(tests)
+
+string(REPLACE ";" "$<SEMICOLON>" merge_inputs "${MLA500_DATABASES}")
+add_custom_command(
+    OUTPUT "${CMAKE_BINARY_DIR}/mlang_commands.json"
+    COMMAND "${CMAKE_COMMAND}" "-DOUTPUT=${CMAKE_BINARY_DIR}/mlang_commands.json"
+        "-DINPUTS=${merge_inputs}"
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/MergeMlangCommands.cmake"
+    DEPENDS ${MLA500_DATABASES} cmake/MergeMlangCommands.cmake
+    COMMENT "Merging mlang_commands.json"
+    VERBATIM)
+add_custom_target(mlang-commands ALL DEPENDS "${CMAKE_BINARY_DIR}/mlang_commands.json")
+add_dependencies(mlang-commands ${MLA500_TARGETS})

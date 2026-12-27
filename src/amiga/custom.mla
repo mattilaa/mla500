@@ -1,0 +1,48 @@
+/// \file custom.mla
+/// \brief Custom chip register stub (DFF000). Writes are latched, and the four
+/// set/clear registers read back correctly. Nothing else has any effect yet.
+
+pub struct Custom {
+    var regs: fixedarray<u16, 256>;
+};
+
+impl Custom {
+    pub fn reset(self: &mut Self) -> void {
+        var k: i64 = 0;
+        while k < 256 {
+            self.regs[k] = 0u16;
+            k += 1;
+        }
+    }
+
+    /// @brief Read the word register at byte offset `offset` (0-1FE).
+    pub fn read(self: &Self, offset: u32) -> u32 {
+        let reg: u32 = offset & 510u32;
+        switch reg {
+            case 0x002u32: { return u32(self.regs[0x096 / 2]) & 0x7FFFu32; } // DMACONR
+            case 0x010u32: { return u32(self.regs[0x09E / 2]) & 0x7FFFu32; } // ADKCONR
+            case 0x01Cu32: { return u32(self.regs[0x09A / 2]) & 0x7FFFu32; } // INTENAR
+            case 0x01Eu32: { return u32(self.regs[0x09C / 2]) & 0x7FFFu32; } // INTREQR
+            case 0x004u32: { return 0u32; } // VPOSR: OCS PAL Agnus, line 0
+            case 0x006u32: { return 0u32; } // VHPOSR
+            default: { return 0xFFFFu32; }
+        }
+    }
+
+    pub fn write(self: &mut Self, offset: u32, value: u32) -> void {
+        let reg: u32 = offset & 510u32;
+        let index: i64 = i64(reg >> 1);
+        if reg == 0x096u32 || reg == 0x09Au32 || reg == 0x09Cu32 || reg == 0x09Eu32 {
+            // Bit 15 selects whether the other set bits are set or cleared.
+            let bits: u32 = value & 0x7FFFu32;
+            let old: u32 = u32(self.regs[index]);
+            if (value & 0x8000u32) != 0u32 {
+                self.regs[index] = u16(old | bits);
+            } else {
+                self.regs[index] = u16(old & ~bits & 0x7FFFu32);
+            }
+            return;
+        }
+        self.regs[index] = u16(value & 0xFFFFu32);
+    }
+}

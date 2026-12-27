@@ -1,0 +1,377 @@
+/// \file cpu.mla
+/// \brief 68000 state, prefetch queue, bus access and exception processing.
+///
+/// `ir` holds the opcode being executed and `irc` the word after it. `pc` is the
+/// address the next prefetch will read, so an instruction at A starts with pc = A + 4.
+///
+/// A word access to an odd address sets `fault`. From then on every bus access and
+/// idle period of the instruction does nothing, and handlers must not commit results.
+/// `execute` then builds the address error frame. The PC in that frame is not simply the
+/// current one: handlers keep `fault_pc` at the value the real chip would push.
+
+mod amiga::bus;
+mod m68k::alu;
+use amiga::bus::*;
+use m68k::alu::*;
+
+pub struct Cpu {
+    // D0-D7, then A0-A7. A7 is the active stack pointer; the other one is in
+    // `usp` (supervisor mode) or `ssp` (user mode).
+    var r: fixedarray<u32, 16>;
+    var usp: u32;
+    var ssp: u32;
+    var sr: u32;
+    var pc: u32;
+    var ir: u32;
+    var irc: u32;
+    var bus: Bus;
+
+    var opcode: u32;
+    var ea_fc: u32;
+    var fault: bool;
+    var fault_addr: u32;
+    var fault_status: u32;
+    var fault_pc: u32;
+    var fault_ir: u32;
+
+    var stopped: bool;
+    var halted: bool;
+    // True when the instruction was aborted, which suppresses its trace exception.
+    var aborted: bool;
+    // Interrupt level on the IPL pins (0-7), set by the machine.
+    var ipl: u32;
+    var ipl_seen: u32;
+};
+
+impl Cpu {
+    pub fn new(bus: Bus) -> Cpu {
+        var c: Cpu {};
+        c.bus = bus;
+        c.sr = 0x2700u32;
+        return c;
+    }
+
+    // ---- status register ----
+
+    pub fn supervisor(self: &Self) -> bool {
+        return (self.sr & 0x2000u32) != 0u32;
+    }
+
+    pub fn data_fc(self: &Self) -> u32 {
+        return (self.sr & 0x2000u32) != 0u32 ? 5u32 : 1u32;
+    }
+
+    pub fn program_fc(self: &Self) -> u32 {
+        return (self.sr & 0x2000u32) != 0u32 ? 6u32 : 2u32;
+    }
+
+    pub fn set_sr(self: &mut Self, value: u32) -> void {
+        let next: u32 = value & 0xA71Fu32;
+        if ((next ^ self.sr) & 0x2000u32) != 0u32 {
+            if (next & 0x2000u32) != 0u32 {
+                self.usp = self.r[15];
+                self.r[15] = self.ssp;
+            } else {
+                self.ssp = self.r[15];
+                self.r[15] = self.usp;
+            }
+        }
+        self.sr = next;
+    }
+
+    pub fn set_ccr(self: &mut Self, ccr: u32) -> void {
+        self.sr = (self.sr & 0xFF00u32) | (ccr & 0x1Fu32);
+    }
+
+    /// @brief Set N, Z, V and C; keep X.
+    pub fn set_nzvc(self: &mut Self, flags: u32) -> void {
+        self.sr = (self.sr & 0xFFF0u32) | flags;
+    }
+
+    /// @brief Set N, Z, V and C, and copy C to X.
+    pub fn set_xnzvc(self: &mut Self, flags: u32) -> void {
+        self.sr = (self.sr & 0xFFE0u32) | flags | ((flags & 1u32) << 4);
+    }
+
+    pub fn condition(self: &Self, code: u32) -> bool {
+        let c: bool = (self.sr & 1u32) != 0u32;
+        let v: bool = (self.sr & 2u32) != 0u32;
+        let z: bool = (self.sr & 4u32) != 0u32;
+        let n: bool = (self.sr & 8u32) != 0u32;
+        var met: bool = true;
+        switch (code >> 1) & 7u32 {
+            case 0u32: { met = true; }
+            case 1u32: { met = !c && !z; }
+            case 2u32: { met = !c; }
+            case 3u32: { met = !z; }
+            case 4u32: { met = !v; }
+            case 5u32: { met = !n; }
+            case 6u32: { met = n == v; }
+            default: { met = !z && n == v; }
+        }
+        return (code & 1u32) != 0u32 ? !met : met;
+    }
+
+    // ---- bus access ----
+
+    pub fn idle(self: &mut Self, count: u32) -> void {
+        if !self.fault && count != 0u32 {
+            self.bus.idle(count);
+        }
+    }
+
+    fn address_fault(self: &mut Self, addr: u32, fc: u32, reading: bool, data: u32) -> void {
+        self.fault = true;
+        self.fault_addr = addr;
+        self.fault_status = fc | (reading ? 16u32 : 0u32);
+        self.bus.cycles += 4;
+        if self.bus.log_on {
+            self.bus.log_entry(reading ? 4u32 : 5u32, 4u32, fc, addr, data & 0xFFFFu32, 1u32, 1u32);
+        }
+    }
+
+    pub fn read16(self: &mut Self, addr: u32, fc: u32) -> u32 {
+        if self.fault {
+            return 0u32;
+        }
+        unlikely if (addr & 1u32) != 0u32 {
+            self.address_fault(addr, fc, true, 0u32);
+            return 0u32;
+        }
+        return self.bus.read16(addr, fc);
+    }
+
+    pub fn write16(self: &mut Self, addr: u32, value: u32) -> void {
+        if self.fault {
+            return;
+        }
+        let fc: u32 = self.data_fc();
+        unlikely if (addr & 1u32) != 0u32 {
+            self.address_fault(addr, fc, false, value);
+            return;
+        }
+        self.bus.write16(addr, value & 0xFFFFu32, fc);
+    }
+
+    /// @brief Read an operand; longs read the high word first.
+    pub fn read_size(self: &mut Self, addr: u32, size: u32, fc: u32) -> u32 {
+        if size == 0u32 {
+            return self.fault ? 0u32 : self.bus.read8(addr, fc);
+        }
+        let first: u32 = self.read16(addr, fc);
+        if size == 1u32 {
+            return first;
+        }
+        return (first << 16) | self.read16(addr + 2u32, fc);
+    }
+
+    /// @brief Write an operand; longs write the high word first.
+    pub fn write_size(self: &mut Self, addr: u32, value: u32, size: u32) -> void {
+        if size == 0u32 {
+            if !self.fault {
+                let fc: u32 = self.data_fc();
+                self.bus.write8(addr, value, fc);
+            }
+            return;
+        }
+        if size == 2u32 {
+            self.write16(addr, value >> 16);
+            self.write16(addr + 2u32, value);
+            return;
+        }
+        self.write16(addr, value);
+    }
+
+    /// @brief Write back a read-modify-write result; longs write the low word first.
+    pub fn write_back(self: &mut Self, addr: u32, value: u32, size: u32) -> void {
+        if size == 2u32 {
+            self.write16(addr + 2u32, value);
+            self.write16(addr, value >> 16);
+            return;
+        }
+        self.write_size(addr, value, size);
+    }
+
+    /// @brief Push a long, high word first in time (JSR, BSR, PEA, LINK).
+    pub fn push32(self: &mut Self, value: u32) -> void {
+        let sp: u32 = self.r[15] - 4u32;
+        self.r[15] = sp;
+        self.write_size(sp, value, 2u32);
+    }
+
+    // ---- prefetch ----
+
+    /// @brief Take the next extension word and refill the queue behind it.
+    pub fn extension(self: &mut Self) -> u32 {
+        let word: u32 = self.irc;
+        self.refill();
+        return word;
+    }
+
+    fn refill(self: &mut Self) -> void {
+        if self.fault {
+            return;
+        }
+        let fc: u32 = self.program_fc();
+        let at: u32 = self.pc;
+        self.irc = self.read16(at, fc);
+        self.pc = at + 2u32;
+    }
+
+    /// @brief Move to the next opcode and refill the queue behind it.
+    pub fn prefetch(self: &mut Self) -> void {
+        if self.fault {
+            return;
+        }
+        self.ir = self.irc;
+        self.refill();
+    }
+
+    /// @brief Refill the whole queue from `target`, with `gap` idle cycles between the reads.
+    pub fn jump(self: &mut Self, target: u32, gap: u32) -> void {
+        if self.fault {
+            return;
+        }
+        let fc: u32 = self.program_fc();
+        let first: u32 = self.read16(target, fc);
+        if self.fault {
+            return;
+        }
+        self.ir = first;
+        self.pc = target + 2u32;
+        self.idle(gap);
+        self.refill();
+    }
+
+    // ---- exceptions ----
+
+    fn enter_supervisor(self: &mut Self) -> u32 {
+        let old: u32 = self.sr;
+        self.set_sr((old | 0x2000u32) & 0x7FFFu32);
+        return old;
+    }
+
+    fn vector_jump(self: &mut Self, vector: u32) -> void {
+        let fc: u32 = 5u32;
+        let target: u32 = self.read_size(vector * 4u32, 2u32, fc);
+        self.fault_pc = target;
+        self.jump(target, 2u32);
+    }
+
+    /// @brief Build the three-word frame and jump through `vector`.
+    pub fn exception(self: &mut Self, vector: u32, return_pc: u32, delay: u32) -> void {
+        if self.fault {
+            return;
+        }
+        let old: u32 = self.enter_supervisor();
+        self.idle(delay);
+        self.fault_pc = return_pc;
+        let sp: u32 = self.r[15];
+        self.r[15] = sp - 6u32;
+        self.write16(sp - 2u32, return_pc);
+        self.write16(sp - 6u32, old);
+        self.write16(sp - 4u32, return_pc >> 16);
+        self.vector_jump(vector);
+    }
+
+    /// @brief Illegal opcode, line A/F or privilege violation: the frame holds the
+    /// address of the instruction itself.
+    pub fn reject(self: &mut Self, vector: u32) -> void {
+        self.aborted = true;
+        self.exception(vector, self.pc - 4u32, 4u32);
+    }
+
+    /// @brief Address error (group 0): seven-word frame.
+    fn address_error(self: &mut Self) -> void {
+        self.fault = false;
+        self.aborted = true;
+        let old: u32 = self.enter_supervisor();
+        let addr: u32 = self.fault_addr;
+        let pushed_pc: u32 = self.fault_pc;
+        let status: u32 = (self.fault_ir & 0xFFE0u32) | self.fault_status;
+        self.idle(8u32);
+        let sp: u32 = self.r[15];
+        self.r[15] = sp - 14u32;
+        self.write16(sp - 2u32, pushed_pc);
+        self.write16(sp - 6u32, old);
+        self.write16(sp - 4u32, pushed_pc >> 16);
+        self.write16(sp - 8u32, self.fault_ir);
+        self.write16(sp - 10u32, addr);
+        self.write16(sp - 14u32, status);
+        self.write16(sp - 12u32, addr >> 16);
+        self.vector_jump(3u32);
+    }
+
+    /// @brief Turn a pending fault into an address error. A second fault while the
+    /// frame is being built stops the processor until reset.
+    pub fn settle_fault(self: &mut Self) -> void {
+        if !self.fault {
+            return;
+        }
+        self.address_error();
+        if self.fault {
+            self.fault = false;
+            self.halted = true;
+        }
+    }
+
+    /// @brief Hardware reset: load SSP and PC from the vectors at 0.
+    pub fn reset(self: &mut Self) -> void {
+        self.bus.reset_devices();
+        self.fault = false;
+        self.stopped = false;
+        self.halted = false;
+        self.aborted = false;
+        self.ipl = 0u32;
+        self.ipl_seen = 0u32;
+        self.set_sr(0x2700u32);
+        self.idle(14u32);
+        self.r[15] = self.read_size(0u32, 2u32, 6u32);
+        let entry: u32 = self.read_size(4u32, 2u32, 6u32);
+        self.jump(entry, 2u32);
+        if self.fault {
+            self.fault = false;
+            self.halted = true;
+        }
+    }
+
+    // Address of the next instruction. STOP leaves its own two words in the queue.
+    fn next_instruction(self: &Self) -> u32 {
+        return self.stopped ? self.pc : self.pc - 4u32;
+    }
+
+    pub fn trace_exception(self: &mut Self) -> void {
+        let resume: u32 = self.next_instruction();
+        self.stopped = false;
+        self.fault_ir = self.ir;
+        self.exception(9u32, resume, 4u32);
+        self.settle_fault();
+    }
+
+    /// @brief Take a pending interrupt if the mask allows it. Level 7 is edge-triggered.
+    pub fn poll_interrupt(self: &mut Self) -> bool {
+        let level: u32 = self.ipl & 7u32;
+        let edge: bool = level == 7u32 && self.ipl_seen != 7u32;
+        self.ipl_seen = level;
+        if !edge && level <= ((self.sr >> 8) & 7u32) {
+            return false;
+        }
+        let resume: u32 = self.next_instruction();
+        self.stopped = false;
+        self.fault_ir = self.ir;
+        self.fault_pc = resume;
+        let old: u32 = self.enter_supervisor();
+        self.sr = (self.sr & 0xF8FFu32) | (level << 8);
+        self.idle(6u32);
+        let sp: u32 = self.r[15];
+        self.r[15] = sp - 6u32;
+        self.write16(sp - 2u32, resume);
+        // Interrupt acknowledge. The A500 always answers with an autovector.
+        self.idle(8u32);
+        self.write16(sp - 6u32, old);
+        self.write16(sp - 4u32, resume >> 16);
+        self.vector_jump(24u32 + level);
+        self.settle_fault();
+        return true;
+    }
+}

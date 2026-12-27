@@ -1,0 +1,57 @@
+/// \file sys.mla
+/// \brief libc bindings: zeroed buffers, whole-file reads, a clock and hex text.
+
+mod std::strbuf;
+
+extern fn calloc(count: i64, size: i64) -> ptr<u8>;
+extern fn fopen(path: str8, mode: str8) -> ptr<void>;
+extern fn fread(buf: ptr<u8>, size: i64, count: i64, stream: ptr<void>) -> i64;
+extern fn fclose(stream: ptr<void>) -> i32;
+extern fn clock_gettime(clock_id: i32, ts: ptr<i64>) -> i32;
+
+/// @brief Allocate `count` zeroed bytes. Buffers live as long as the program.
+pub fn alloc_bytes(count: i64) -> ptr<u8> {
+    unsafe {
+        return calloc(count, 1);
+    }
+}
+
+/// @brief Read at most `limit` bytes of a file. Returns the byte count, or -1 if it
+/// cannot be opened. Pass a limit above the largest valid size to detect long files.
+pub fn read_file(path: str8, into: ptr<u8>, limit: i64) -> i64 {
+    unsafe {
+        let stream: ptr<void> = fopen(path, "rb");
+        if ptr_address(stream) == 0u64 {
+            return -1;
+        }
+        let count: i64 = fread(into, 1, limit, stream);
+        fclose(stream);
+        return count;
+    }
+}
+
+/// @brief Monotonic time in nanoseconds (CLOCK_MONOTONIC is 6 on macOS).
+pub fn monotonic_ns() -> i64 {
+    var ts: fixedarray<i64, 2> = {};
+    unsafe {
+        clock_gettime(6, &mut ts[0]);
+    }
+    return ts[0] * 1000000000 + ts[1];
+}
+
+fn hex_digit(value: u32) -> str8 {
+    let digits: fixedarray<str8, 16> = ["0", "1", "2", "3", "4", "5", "6", "7",
+                                        "8", "9", "a", "b", "c", "d", "e", "f"];
+    return digits[i64(value & 15u32)];
+}
+
+/// @brief Fixed-width lower-case hexadecimal text (mlang's format! has no `x`).
+pub fn hex(value: u32, digits: i32) -> str8 {
+    var text: str8 = "";
+    var k: i32 = digits - 1;
+    while k >= 0 {
+        text = format!("{}{}", text, hex_digit(value >> u32(k * 4)));
+        k -= 1;
+    }
+    return text;
+}

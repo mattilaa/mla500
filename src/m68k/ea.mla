@@ -1,0 +1,129 @@
+/// \file ea.mla
+/// \brief 68000 effective addresses. `mode` and `reg` are the three-bit opcode fields.
+
+mod m68k::alu;
+mod m68k::cpu;
+use m68k::alu::*;
+use m68k::cpu::*;
+
+impl Cpu {
+    /// @brief Bit mask with one bit per addressing mode: Dn, An, (An), (An)+, -(An), d16(An),
+    /// d8(An,Xn), abs.w, abs.l, d16(PC), d8(PC,Xn), #imm. Zero if the encoding is unused.
+    pub fn ea_bit(mode: u32, reg: u32) -> u32 {
+        if mode < 7u32 {
+            return 1u32 << mode;
+        }
+        return reg < 5u32 ? 128u32 << reg : 0u32;
+    }
+
+    // Step of (An)+ and -(An): bytes on A7 keep the stack word-aligned.
+    fn step_of(reg: u32, size: u32) -> u32 {
+        return size == 0u32 && reg == 7u32 ? 2u32 : Alu::size_bytes(size);
+    }
+
+    /// @brief d8(base,Xn). The index is added during two idle cycles.
+    pub fn indexed(self: &mut Self, base: u32) -> u32 {
+        let word: u32 = self.irc;
+        var index: u32 = self.r[i64((word >> 12) & 15u32)];
+        if (word & 0x800u32) == 0u32 {
+            index = Alu::sext16(index);
+        }
+        return base + index + Alu::sext8(word);
+    }
+
+    /// @brief Address of a memory operand. Consumes extension words, applies
+    /// predecrement (not postincrement), and sets `ea_fc` and `fault_pc`.
+    pub fn ea_address(self: &mut Self, mode: u32, reg: u32, size: u32) -> u32 {
+        let an: i64 = i64(8u32 + (reg & 7u32));
+        self.ea_fc = self.data_fc();
+        self.fault_pc = self.pc - 2u32;
+        switch mode {
+            case 2u32: { return self.r[an]; }
+            case 3u32: { return self.r[an]; }
+            case 4u32: {
+                self.idle(2u32);
+                self.r[an] -= Cpu::step_of(reg, size);
+                if size != 2u32 {
+                    self.fault_pc = self.pc;
+                }
+                return self.r[an];
+            }
+            case 5u32: {
+                let base: u32 = self.r[an];
+                return base + Alu::sext16(self.extension());
+            }
+            case 6u32: {
+                self.idle(2u32);
+                let addr: u32 = self.indexed(self.r[an]);
+                self.extension();
+                return addr;
+            }
+            default: { return self.ea_extended(reg); }
+        }
+    }
+
+    // Mode 7: absolute and PC-relative.
+    fn ea_extended(self: &mut Self, reg: u32) -> u32 {
+        switch reg {
+            case 0u32: {
+                self.fault_pc = self.pc;
+                return Alu::sext16(self.extension());
+            }
+            case 1u32: {
+                self.fault_pc = self.pc + 2u32;
+                let high: u32 = self.extension() << 16;
+                return high | self.extension();
+            }
+            case 2u32: {
+                self.ea_fc = self.program_fc();
+                let base: u32 = self.pc - 2u32;
+                return base + Alu::sext16(self.extension());
+            }
+            default: {
+                self.ea_fc = self.program_fc();
+                self.idle(2u32);
+                let addr: u32 = self.indexed(self.pc - 2u32);
+                self.extension();
+                return addr;
+            }
+        }
+    }
+
+    pub fn immediate(self: &mut Self, size: u32) -> u32 {
+        let first: u32 = self.extension();
+        if size == 2u32 {
+            return (first << 16) | self.extension();
+        }
+        return first & Alu::size_mask(size);
+    }
+
+    /// @brief Read a memory operand at `addr` and apply postincrement.
+    pub fn ea_read(self: &mut Self, mode: u32, reg: u32, addr: u32, size: u32) -> u32 {
+        let fc: u32 = self.ea_fc;
+        let value: u32 = self.read_size(addr, size, fc);
+        // A faulting word read has already incremented the register; a long has not.
+        if mode == 3u32 && (!self.fault || size != 2u32) {
+            self.r[i64(8u32 + (reg & 7u32))] += Cpu::step_of(reg, size);
+        }
+        return value;
+    }
+
+    /// @brief Read any source operand, including registers and immediates.
+    pub fn operand(self: &mut Self, mode: u32, reg: u32, size: u32) -> u32 {
+        if mode < 2u32 {
+            return self.r[i64((mode * 8u32 + reg) & 15u32)] & Alu::size_mask(size);
+        }
+        if mode == 7u32 && reg == 4u32 {
+            return self.immediate(size);
+        }
+        let addr: u32 = self.ea_address(mode, reg, size);
+        return self.ea_read(mode, reg, addr, size);
+    }
+
+    /// @brief Write the low part of a data register.
+    pub fn set_d(self: &mut Self, reg: u32, value: u32, size: u32) -> void {
+        let mask: u32 = Alu::size_mask(size);
+        let index: i64 = i64(reg & 7u32);
+        self.r[index] = (self.r[index] & ~mask) | (value & mask);
+    }
+}

@@ -1,0 +1,114 @@
+/// \file bus_tests.mla
+/// \brief A500 memory map: mirrors, ROM overlay, byte lanes and device decoding.
+
+mod std::testing;
+mod amiga::bus;
+use std::testing::*;
+use amiga::bus::*;
+
+fn same(expected: u32, actual: u32) -> void {
+    expect_eq_i64(i64(expected), i64(actual));
+}
+
+// Clears OVL the way Kickstart does: CIA-A port A bit 0 as an output driving 0.
+fn clear_overlay(b: &mut Bus) -> void {
+    b.write8(0xBFE201u32, 3u32, 5u32);
+    b.write8(0xBFE001u32, 2u32, 5u32);
+}
+
+#[test]
+fn test_overlay_maps_rom_at_zero_until_cleared() -> void {
+    var b: Bus = Bus::amiga(false);
+    b.poke_rom(0, 0x1111u32);
+    same(0x1111u32, b.read16(0u32, 6u32));
+    same(0x1111u32, b.read16(0xF80000u32, 6u32));
+    clear_overlay(&mut b);
+    same(0u32, b.read16(0u32, 6u32));
+    b.write16(0u32, 0x2222u32, 5u32);
+    same(0x2222u32, b.read16(0u32, 6u32));
+    b.reset_devices();
+    same(0x1111u32, b.read16(0u32, 6u32));
+    clear_overlay(&mut b);
+    same(0x2222u32, b.read16(0u32, 6u32));
+}
+
+#[test]
+fn test_chip_ram_is_mirrored_through_two_megabytes() -> void {
+    var b: Bus = Bus::amiga(false);
+    clear_overlay(&mut b);
+    b.write16(0x012344u32, 0xBEEFu32, 5u32);
+    same(0xBEEFu32, b.read16(0x092344u32, 5u32));
+    same(0xBEEFu32, b.read16(0x192344u32, 5u32));
+    same(0xFFFFu32, b.read16(0x212344u32, 5u32));
+}
+
+#[test]
+fn test_rom_ignores_writes() -> void {
+    var b: Bus = Bus::amiga(false);
+    b.poke_rom(0x40000, 0x4E71u32);
+    b.write16(0xFC0000u32, 0u32, 5u32);
+    b.write8(0xFC0001u32, 0u32, 5u32);
+    same(0x4E71u32, b.read16(0xFC0000u32, 6u32));
+}
+
+#[test]
+fn test_bytes_are_big_endian() -> void {
+    var b: Bus = Bus::amiga(false);
+    clear_overlay(&mut b);
+    b.write16(0x1000u32, 0x1234u32, 5u32);
+    same(0x12u32, b.read8(0x1000u32, 5u32));
+    same(0x34u32, b.read8(0x1001u32, 5u32));
+    b.write8(0x1001u32, 0xABu32, 5u32);
+    same(0x12ABu32, b.read16(0x1000u32, 5u32));
+}
+
+#[test]
+fn test_addresses_wrap_at_24_bits() -> void {
+    var b: Bus = Bus::amiga(false);
+    clear_overlay(&mut b);
+    b.write16(0xAB001000u32, 0x5678u32, 5u32);
+    same(0x5678u32, b.read16(0x1000u32, 5u32));
+}
+
+#[test]
+fn test_slow_ram_replaces_the_custom_register_mirror() -> void {
+    var fitted: Bus = Bus::amiga(true);
+    fitted.write16(0xC00000u32, 0x5555u32, 5u32);
+    fitted.write16(0xC7FFFEu32, 0x6666u32, 5u32);
+    same(0x5555u32, fitted.read16(0xC00000u32, 5u32));
+    same(0x6666u32, fitted.read16(0xC7FFFEu32, 5u32));
+
+    // Without it, INTENA appears at C0009A as well as DFF09A.
+    var bare: Bus = Bus::amiga(false);
+    bare.write16(0xC0009Au32, 0xC008u32, 5u32);
+    same(0x4008u32, bare.read16(0xDFF01Cu32, 5u32));
+}
+
+#[test]
+fn test_set_clear_registers() -> void {
+    var b: Bus = Bus::amiga(false);
+    b.write16(0xDFF096u32, 0x8210u32, 5u32);
+    same(0x0210u32, b.read16(0xDFF002u32, 5u32));
+    b.write16(0xDFF096u32, 0x0010u32, 5u32);
+    same(0x0200u32, b.read16(0xDFF002u32, 5u32));
+}
+
+#[test]
+fn test_cia_lanes() -> void {
+    var b: Bus = Bus::amiga(false);
+    // CIA-A register 4 is BFE401 (odd); CIA-B register 4 is BFD400 (even).
+    b.write8(0xBFE401u32, 0x12u32, 5u32);
+    b.write8(0xBFD400u32, 0x34u32, 5u32);
+    same(0x12u32, b.read8(0xBFE401u32, 5u32));
+    same(0x34u32, b.read8(0xBFD400u32, 5u32));
+    same(0xFFu32, b.read8(0xBFE400u32, 5u32));
+}
+
+#[test]
+fn test_every_access_takes_four_cycles() -> void {
+    var b: Bus = Bus::amiga(false);
+    b.read16(0u32, 6u32);
+    b.write8(0x1001u32, 0u32, 5u32);
+    b.idle(2u32);
+    expect_eq_i64(10, b.cycles);
+}
