@@ -19,6 +19,9 @@ Amiga 500 emulator for macOS on Apple Silicon, written in mlang and built with C
   exception frame (`malloc` and `setjmp`), which made the emulator about ten times slower.
 - Code called from `Mixer::process` runs on the Core Audio thread. It must not allocate, lock or
   print, so it may only use `impl` methods and the atomic intrinsics, not `std::thread` functions.
+- `Machine::work` runs the machine and feeds the sound on a second thread. Everything else that
+  touches the machine must hold `worker`'s lock, and only briefly, or sound gets gaps. Never wait
+  for the display while holding it.
 - Keep large arrays out of structs: `Custom` and `Bus` are passed around by value, and mlang 0.4.8
   took minutes to compile a 6250-word one. Allocate a buffer with `alloc_bytes` instead.
 - Never commit Kickstart ROMs or other copyrighted Amiga software.

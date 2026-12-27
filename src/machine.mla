@@ -9,6 +9,7 @@ mod m68k::ea;
 mod m68k::decode;
 mod control::socket;
 mod audio::sound;
+mod video::pacing;
 use amiga::sys::*;
 use amiga::bus::*;
 use amiga::custom::*;
@@ -17,6 +18,7 @@ use m68k::ea::*;
 use m68k::decode::*;
 use control::socket::*;
 use audio::sound::*;
+use video::pacing::*;
 
 pub struct Machine {
     var cpu: Cpu;
@@ -29,6 +31,14 @@ pub struct Machine {
     var server: Socket;
     var caller: Socket;
     var caller_since: i64;
+    // `work` runs the machine on a second thread. The lock guards everything above.
+    var worker: Worker;
+    var pacer: Pacer;
+    var stopping: bool;
+    // Frame that the screen has.
+    var uploaded: i64;
+    // Time spent running, in ns, for --stats.
+    var busy: i64;
 };
 
 impl Machine {
@@ -46,6 +56,53 @@ impl Machine {
             || (self.cpu.bus.custom.frames == frame && self.cpu.bus.custom.line < line)) {
             self.cpu.step();
         }
+    }
+
+    /// @brief Where the machine is, in frames.
+    pub fn place(self: &Self) -> f64 {
+        return f64(self.cpu.bus.custom.frames)
+            + f64(self.cpu.bus.custom.line) / f64(self.cpu.bus.custom.lines_in_frame());
+    }
+
+    // Run up to where the machine should be now, and pass on the sound.
+    fn catch_up(self: &mut Self) -> void {
+        let now: i64 = Worker::now();
+        var place: f64 = self.pacer.place_at(f64(now));
+        if place > self.place() + 6.0 {
+            // The computer slept. Go on from here.
+            self.pacer.start(now, self.place());
+            place = self.place();
+        }
+        let frame: i64 = i64(place);
+        self.run_to(frame, u32((place - f64(frame)) * f64(self.cpu.bus.custom.lines_in_frame())));
+        let motors: i64 = self.cpu.bus.custom.disk.motors();
+        let disks: i64 = self.cpu.bus.custom.disk.disks();
+        self.sound.drives.watch(motors, disks, self.cpu.bus.custom.disk.changes());
+        let share: f64 = self.sound.feed(self.cpu.bus.custom.paula.frames, self.cpu.bus.custom.paula.made,
+            self.cpu.bus.custom.disk.steps, self.cpu.bus.custom.disk.step_count,
+            self.pacer.frame_rate() / Pacer::pal_rate());
+        self.cpu.bus.custom.paula.set_speed(share, self.true_pitch);
+        self.busy += Worker::now() - now;
+    }
+
+    /// @brief The second thread: run in steps of a millisecond, by the clock. Nothing here
+    /// waits for the display, so sound goes on when that stalls.
+    pub fn work(self: &mut Self) -> i64 {
+        Worker::hasten();
+        var next: i64 = Worker::now();
+        var going: bool = true;
+        while going {
+            self.worker.hold();
+            if !self.paused && !self.cpu.halted && self.pacer.started {
+                self.catch_up();
+            }
+            going = !self.stopping;
+            self.worker.release();
+            let now: i64 = Worker::now();
+            next = next + 1000000 > now ? next + 1000000 : now;
+            Worker::sleep_until(next);
+        }
+        return 0;
     }
 
     pub fn halted(self: &Self) -> i32 {

@@ -304,11 +304,11 @@ impl Screen {
             let desktop: ptr<f32> = SDL_GetDesktopDisplayMode(display);
             let mode: ptr<f32> = self.full_mode;
             var found: bool = false;
-            if ptr_address(desktop) != 0u64 && !Pacer::suits(f64(desktop[5]), self.fast) {
+            if ptr_address(desktop) != 0u64 && Pacer::whole_repeats(f64(desktop[5]), self.fast) == 0 {
                 let size: ptr<i32> = ptr_from_address<i32>(ptr_address(desktop));
                 found = SDL_GetClosestFullscreenDisplayMode(display, size[2], size[3],
                     self.fast ? f32(60.0) : f32(50.0), true, mode);
-                found = found && Pacer::suits(f64(mode[5]), self.fast) && mode[4] >= desktop[4];
+                found = found && Pacer::whole_repeats(f64(mode[5]), self.fast) > 0 && mode[4] >= desktop[4];
             }
             SDL_SetWindowFullscreenMode(self.window, found ? mode : ptr_from_address<f32>(0u64));
         }

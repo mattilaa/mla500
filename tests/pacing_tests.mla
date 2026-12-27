@@ -1,5 +1,5 @@
 /// \file pacing_tests.mla
-/// \brief Amiga frames per display refresh, blending weights and refresh rate measurement.
+/// \brief Which Amiga frames the display refreshes show, on displays that behave and others.
 
 mod std::testing;
 mod video::pacing;
@@ -11,151 +11,149 @@ fn near(expected: f64, actual: f64) -> void {
     expect_true(difference < 0.01 && difference > -0.01);
 }
 
+// A display and a machine that is always where the pacer wants it.
+struct Show {
+    var pacer: Pacer;
+    var now: i64;
+    var refreshes: i64;
+};
+
+impl Show {
+    fn open(refresh: f64, fast: bool) -> Show {
+        var s: Show {};
+        s.pacer = Pacer::new(refresh, fast);
+        s.now = 1000000000;
+        s.pacer.refreshed(s.now);
+        s.pacer.start(s.now, 0.0);
+        return s;
+    }
+
+    // One refresh that takes `took` ns. Drawing begins 3 ms before it is due.
+    fn refresh(self: &mut Self, took: i64) -> void {
+        if !self.pacer.started {
+            self.pacer.start(self.now, self.pacer.place_at(f64(self.now)));
+        }
+        self.pacer.plan(self.pacer.beat + self.pacer.period - 3000000.0);
+        // Report the time up to 0.4 ms late.
+        self.refreshes += 1;
+        self.now += took;
+        let time: i64 = self.now + (self.refreshes * 7919) % 400000;
+        self.pacer.measure(time);
+        self.pacer.refreshed(time);
+    }
+}
+
 #[test]
 fn test_lock_gives_every_frame_the_same_number_of_refreshes() -> void {
-    let rates: list<f64> = [60.0, 59.94, 120.0, 50.0, 100.0, 144.0, 240.0];
-    let repeats: list<i64> = [1, 1, 2, 1, 2, 3, 4];
+    let rates: list<f64> = [60.0, 59.94, 120.0, 240.0, 50.0, 100.0, 49.92];
+    let repeats: list<i64> = [1, 1, 2, 4, 1, 2, 1];
     var k: i64 = 0;
     while k < 7 {
-        var p: Pacer = Pacer::new(rates[k], true);
-        expect_true(p.locked);
-        near(rates[k] / f64(repeats[k]), p.frame_rate());
-        var n: i64 = 0;
-        while n < 24 {
-            expect_eq_i64(n % repeats[k] == 0 ? 1 : 0, p.next());
-            near(1.0, p.weight());
+        var s: Show = Show::open(rates[k], k < 4);
+        expect_true(s.pacer.locked);
+        near(rates[k] / f64(repeats[k]), s.pacer.frame_rate());
+        s.refresh(i64(1000000000.0 / rates[k]));
+        var n: i64 = 1;
+        while n < 400 {
+            let before: i64 = s.pacer.goal;
+            let first: bool = s.pacer.left == 0;
+            s.refresh(i64(1000000000.0 / rates[k]));
+            expect_eq_i64(first ? 1 : 0, s.pacer.goal - before);
+            near(1.0, s.pacer.weight(s.pacer.goal));
             n += 1;
         }
+        // The speed, and so the pitch, hardly moves although refreshes seem to jitter.
+        expect_true(s.pacer.frame_rate() / rates[k] * f64(repeats[k]) > 0.9995);
+        expect_true(s.pacer.frame_rate() / rates[k] * f64(repeats[k]) < 1.0005);
         k += 1;
     }
 }
 
 #[test]
-fn test_no_lock_when_the_speed_would_be_far_off() -> void {
-    let p: Pacer = Pacer::new(75.0, true);
-    expect_false(p.locked);
-    near(Pacer::pal_rate(), p.frame_rate());
-}
-
-#[test]
-fn test_original_speed_locks_on_50_and_100_hz() -> void {
-    let rates: list<f64> = [50.0, 100.0, 49.92, 60.0, 120.0, 48.0, 75.0];
+fn test_no_lock_when_the_speed_would_be_off() -> void {
+    let rates: list<f64> = [75.0, 50.0, 144.0, 60.0, 120.0, 48.0];
     var k: i64 = 0;
-    while k < 7 {
-        let p: Pacer = Pacer::new(rates[k], false);
-        expect_true(p.locked == (k < 3));
-        expect_true(p.frame_rate() > 49.4 && p.frame_rate() < 50.5);
+    while k < 6 {
+        let p: Pacer = Pacer::new(rates[k], k < 3);
+        expect_false(p.locked);
+        near(k < 3 ? 60.0 : Pacer::pal_rate(), p.frame_rate());
         k += 1;
     }
 }
 
 #[test]
-fn test_original_speed_on_60_hz() -> void {
-    var p: Pacer = Pacer::new(60.0, false);
-    var frames: i64 = 0;
-    var newest: f64 = 0.0;
-    var n: i64 = 0;
-    while n < 6000 {
-        let count: i64 = p.next();
-        expect_true(count <= 1);
-        // Weights are the average position in time: it advances evenly.
-        frames += count;
-        let position: f64 = f64(frames) + p.phase;
-        near(0.832, position - newest);
-        newest = position;
-        expect_true(p.weight() >= 0.0 && p.weight() <= 1.0);
-        n += 1;
+fn test_original_speed_on_60_and_120_hz() -> void {
+    let rates: list<f64> = [60.0, 120.0];
+    var k: i64 = 0;
+    while k < 2 {
+        var s: Show = Show::open(rates[k], false);
+        let step: f64 = Pacer::pal_rate() / rates[k];
+        s.refresh(i64(1000000000.0 / rates[k]));
+        var n: i64 = 0;
+        while n < 3000 {
+            let before: f64 = s.pacer.place;
+            s.refresh(i64(1000000000.0 / rates[k]));
+            // Frames and shares advance evenly.
+            let moved: f64 = s.pacer.place - before;
+            expect_true(moved > step - 0.003 && moved < step + 0.003);
+            let share: f64 = s.pacer.weight(s.pacer.goal);
+            let age: f64 = (s.pacer.place - f64(s.pacer.goal)) / step;
+            expect_true(share > (age < 1.0 ? age : 1.0) - 0.01 && share <= 1.0);
+            n += 1;
+        }
+        // 3001 refreshes
+        expect_true(s.pacer.place > 3000.0 * step && s.pacer.place < 3002.0 * step);
+        k += 1;
     }
-    expect_true(frames >= 4991 && frames <= 4992);
+}
+
+#[test]
+fn test_stalls_do_not_slow_the_machine() -> void {
+    var k: i64 = 0;
+    while k < 2 {
+        // Every tenth refresh takes 80 ms.
+        var s: Show = Show::open(120.0, k == 1);
+        var n: i64 = 0;
+        while n < 1001 {
+            s.refresh(n % 10 == 9 ? 83333333 : 8333333);
+            n += 1;
+        }
+        let rate: f64 = f64(s.pacer.goal) * 1000000000.0 / f64(s.now - 1000000000);
+        expect_true(rate > Pacer::wanted_rate(k == 1) * 0.995 && rate < Pacer::wanted_rate(k == 1) * 1.005);
+        near(120.0, s.pacer.refresh);
+        k += 1;
+    }
 }
 
 #[test]
 fn test_measured_rate_replaces_a_wrong_one() -> void {
     // Reported as 120 Hz, but really 60, as in low power mode.
-    var p: Pacer = Pacer::new(120.0, true);
-    expect_eq_i64(2, p.repeats);
-    var now: i64 = 1000000000;
+    var s: Show = Show::open(120.0, true);
+    expect_eq_i64(2, s.pacer.repeats);
     var n: i64 = 0;
-    while n < 130 {
-        p.measure(now, true);
-        now += 16666667;
+    while n < 700 {
+        s.refresh(16666667);
         n += 1;
     }
-    expect_eq_i64(1, p.repeats);
-    near(60.0, p.refresh);
-    // A pause is not a slow refresh.
-    p.measure(0, true);
-    now += 5000000000;
-    n = 0;
-    while n < 130 {
-        p.measure(now, true);
-        now += 16666667;
-        n += 1;
-    }
-    near(60.0, p.refresh);
-}
-
-#[test]
-fn test_work_is_spread_over_the_refreshes() -> void {
-    // Two refreshes for each frame: whole frames and halves in turn.
-    var p: Pacer = Pacer::new(120.0, true);
-    expect_eq_i64(1, p.next());
-    near(0.0, p.part());
-    expect_eq_i64(0, p.next());
-    near(0.5, p.part());
-    expect_eq_i64(1, p.next());
-    near(0.0, p.part());
-    // At the original speed, missed refreshes do not slow the machine down.
-    var q: Pacer = Pacer::new(60.0, false);
-    var done: i64 = 0;
-    var n: i64 = 0;
-    while n < 300 {
-        done += q.next();
-        q.missed(1);
-        n += 1;
-    }
-    // 600 refreshes of 1/60 s
-    let run: f64 = f64(done) + q.part();
-    expect_true(run > 499.1 && run < 499.3);
+    expect_eq_i64(1, s.pacer.repeats);
+    expect_true(s.pacer.refresh > 59.8 && s.pacer.refresh < 60.2);
 }
 
 #[test]
 fn test_full_speed_returns_after_a_slowdown() -> void {
-    var p: Pacer = Pacer::new(120.0, true);
-    var now: i64 = 1000000000;
+    var s: Show = Show::open(120.0, true);
     var n: i64 = 0;
     while n < 130 {
-        p.measure(now, true);
-        now += 15400000;
+        s.refresh(15400000);
         n += 1;
     }
-    expect_true(p.refresh < 66.0);
+    expect_true(s.pacer.refresh < 66.0);
     // The display is fast again, but only pictures drawn at once show it.
     n = 0;
     while n < 300 {
-        p.measure(now, true);
-        now += p.hurry() || p.refresh > 100.0 ? 8333333 : 15400000;
+        s.refresh(s.pacer.hurry() || s.pacer.refresh > 100.0 ? 8333333 : 15400000);
         n += 1;
     }
-    near(120.0, p.refresh);
-    expect_eq_i64(2, p.repeats);
-}
-
-#[test]
-fn test_original_speed_on_a_display_that_falls_short() -> void {
-    // It says 120 Hz and gives 103, but pictures drawn at once seem to be fast.
-    var p: Pacer = Pacer::new(120.0, false);
-    var now: i64 = 1000000000;
-    var frames: i64 = 0;
-    var n: i64 = 0;
-    while n < 1030 {
-        frames += p.next();
-        let took: i64 = p.hurry() ? 6000000 : 9708738;
-        now += took;
-        p.measure(now, false);
-        p.follow(took, 0);
-        n += 1;
-    }
-    let rate: f64 = f64(frames) * 1000000000.0 / f64(now - 1000000000);
-    expect_true(rate > 49.5 && rate < 50.4);
+    near(120.0, s.pacer.refresh);
+    expect_eq_i64(2, s.pacer.repeats);
 }

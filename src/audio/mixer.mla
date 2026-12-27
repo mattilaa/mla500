@@ -17,7 +17,6 @@ use std::strbuf::byte_at;
 use amiga::sys::*;
 
 extern fn mlang_audio_register_processor_factory(factory: ptr<u8>) -> void;
-extern fn dlsym(handle: i64, name: str8) -> ptr<u8>;
 // The intrinsics behind std::thread. Its own functions allocate an exception frame.
 extern fn atomic_i64_new(initial: i64) -> i64;
 extern fn atomic_i64_load(raw: i64) -> i64;
@@ -110,6 +109,24 @@ impl Mixer {
         return lowest;
     }
 
+    /// @brief Queue the newest frame `count` more times.
+    pub fn hold(self: &mut Self, count: i64) -> void {
+        let at: i64 = Mixer::load(self.state, 1);
+        if count <= 0 || count > 4096 || at == 0 {
+            return;
+        }
+        unsafe {
+            let ring: ptr<f32> = ptr_from_address<f32>(u64(self.state[0]));
+            let from: i64 = ((at - 1) & 16383) * 6;
+            var k: i64 = 0;
+            while k < count * 6 {
+                ring[((at + k / 6) & 16383) * 6 + k % 6] = ring[from + k % 6];
+                k += 1;
+            }
+        }
+        Mixer::store(self.state, 1, at + count);
+    }
+
     /// @brief Queue `count` frames from Paula's ring of 8192, starting at frame `first`,
     /// together with the same number of frames of drive sound.
     pub fn write(self: &mut Self, frames: ptr<f32>, first: i64, count: i64, drives: ptr<f32>) -> void {
@@ -137,7 +154,7 @@ impl Mixer {
         unsafe {
             // Exported symbols of this program. mlang function values are closures, which
             // C cannot call, but a method compiles to a C function called Type_method.
-            let factory: ptr<u8> = dlsym(-2, "Mixer_create");
+            let factory: ptr<u8> = Worker::method("Mixer_create");
             mlang_audio_register_processor_factory(factory);
             return ptr_address(factory) != 0u64;
         }
@@ -173,11 +190,11 @@ impl Mixer {
             into[0] = address;
             // An instrument, so that std::audio plays nothing of its own.
             into[1] = 1u64;
-            into[2] = ptr_address(dlsym(-2, "Mixer_begin"));
-            into[3] = ptr_address(dlsym(-2, "Mixer_note"));
-            into[4] = ptr_address(dlsym(-2, "Mixer_process"));
-            into[5] = ptr_address(dlsym(-2, "Mixer_destroy"));
-            into[6] = ptr_address(dlsym(-2, "Mixer_name"));
+            into[2] = Worker::address("Mixer_begin");
+            into[3] = Worker::address("Mixer_note");
+            into[4] = Worker::address("Mixer_process");
+            into[5] = Worker::address("Mixer_destroy");
+            into[6] = Worker::address("Mixer_name");
         }
         return 0;
     }
