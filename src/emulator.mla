@@ -273,6 +273,7 @@ impl Machine {
         self.stopping = true;
         self.worker.release();
         self.worker.wait();
+        self.sound.copy.close();
         self.sound.close();
         screen.close();
         return self.halted();

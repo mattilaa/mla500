@@ -68,6 +68,8 @@ works set brightness 120
 works set volume 50
 works audio-devices
 works audio-device system
+works audio-copy off
+expect "no output device" audio-copy "no such device"
 expect "no output device" audio-device "no such device"
 expect "from 0 to 100" set stereo 101
 works channel 3 0

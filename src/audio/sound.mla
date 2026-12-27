@@ -14,6 +14,7 @@ mod std::audio::controller;
 mod amiga::sys;
 mod audio::mixer;
 mod audio::drive;
+mod audio::copy;
 mod control::words;
 use std::audio::default_output_device_id;
 use std::audio::output_device_count;
@@ -23,12 +24,15 @@ use std::strbuf::len;
 use amiga::sys::*;
 use audio::mixer::*;
 use audio::drive::*;
+use audio::copy::*;
 use control::words::*;
 
 pub struct Sound {
     var device: AudioController;
     // Name of the output device to use, or "" to follow the system's.
     var chosen: str8;
+    // A second output with the same sound.
+    var copy: Copy;
     var on: bool;
     var mixer: Mixer;
     // Lowest and highest share of the last second, for the report.
@@ -62,6 +66,7 @@ pub struct Sound {
 impl Sound {
     pub fn power_on(self: &mut Self) -> void {
         self.chosen = "";
+        self.copy.power_on();
         self.mixer.power_on();
         self.drives.power_on(48000.0);
         self.reserve = 64;
@@ -112,13 +117,55 @@ impl Sound {
             return format!("there is no output device {}. These are:\n{}", wanted, Sound::list_devices());
         }
         self.chosen = format!("{}", output_device_name(id));
+        if same_text(self.chosen, self.copy.chosen) {
+            // Once is enough.
+            self.copy.chosen = "";
+            self.copy.close();
+        }
         return "";
+    }
+
+    /// @brief Play to a second device as well, or not with "off". Returns an error message or "".
+    pub fn choose_copy(self: &mut Self, wanted: str8) -> str8 {
+        if same_text(wanted, "off") {
+            self.copy.chosen = "";
+            self.copy.close();
+            return "";
+        }
+        let id: i64 = len(wanted) > 0 ? Sound::find_device(wanted) : -1;
+        if id < 0 {
+            return format!("there is no output device {}. These are:\n{}", wanted, Sound::list_devices());
+        }
+        let main: i64 = len(self.chosen) > 0 ? Sound::find_device(self.chosen) : default_output_device_id();
+        if id == main {
+            return format!("{} already plays the sound, so choose another device for the copy", output_device_name(id));
+        }
+        self.copy.chosen = format!("{}", output_device_name(id));
+        return self.on ? self.copy.open(id, self.rate) : "";
+    }
+
+    // Open the copy again if its device stopped or the main one has another sample rate now.
+    fn check_copy(self: &mut Self) -> void {
+        if len(self.copy.chosen) == 0 || (self.copy.on && !self.copy.stalled() && self.copy.rate == self.rate) {
+            return;
+        }
+        self.copy.close();
+        let id: i64 = Sound::find_device(self.copy.chosen);
+        let problem: str8 = id < 0 ? "the device is gone" : self.copy.open(id, self.rate);
+        if len(problem) > 0 {
+            eprintln!("warning: no copy of the sound to {}: {}", self.copy.chosen, problem);
+            self.copy.chosen = "";
+        }
     }
 
     /// @brief Name of the device in use.
     pub fn device_text(self: &Self) -> str8 {
         return !self.on ? "none" : len(self.chosen) > 0 ? self.chosen
             : format!("{} (system output)", output_device_name(self.device_id));
+    }
+
+    pub fn copy_text(self: &Self) -> str8 {
+        return self.copy.on ? self.copy.chosen : "off";
     }
 
     /// @brief Change to the chosen device while running.
@@ -182,6 +229,7 @@ impl Sound {
             return;
         }
         self.last_look = now;
+        self.check_copy();
         let clock: i64 = self.device.frame_clock();
         if clock == self.clock || (len(self.chosen) == 0 && default_output_device_id() != self.device_id) {
             self.close();
@@ -225,6 +273,7 @@ impl Sound {
                 let skip: i64 = self.surplus < count ? self.surplus : count;
                 self.surplus -= skip;
                 self.mixer.write(frames, first + skip, count - skip, self.drives.out);
+                self.copy.feed(self.mixer.state, frames, first, count, self.drives.out);
             }
             let fill: i64 = self.mixer.fill();
             self.longest = fill > self.longest ? fill : self.longest;
@@ -288,6 +337,9 @@ impl Sound {
                                  self.device.dsp_load() * 100.0);
         self.longest = 0;
         self.gaps = 0;
+        if self.copy.on {
+            return format!("{}, copy {} gaps, {:.1f} cents off", line, self.copy.take_gaps(), self.copy.cents());
+        }
         return line;
     }
 }

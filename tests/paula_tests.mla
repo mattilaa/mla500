@@ -10,6 +10,7 @@ mod amiga::custom;
 mod amiga::paula;
 mod audio::mixer;
 mod audio::drive;
+mod audio::copy;
 mod amiga::sys;
 mod amiga::floppy;
 use std::testing::*;
@@ -20,6 +21,7 @@ use amiga::custom::*;
 use amiga::paula::*;
 use audio::mixer::*;
 use audio::drive::*;
+use audio::copy::*;
 use amiga::sys::*;
 use amiga::floppy::*;
 
@@ -335,4 +337,41 @@ fn test_mixer_repeats_the_newest_frame() -> void {
     m.hold(50);
     m.hold(-5);
     expect_eq_i64(150, m.fill());
+}
+
+#[test]
+fn test_copy_is_resampled_smoothly() -> void {
+    var c: Copy {};
+    c.power_on();
+    c.step = 1.003;
+    unsafe {
+        let from: ptr<f32> = ptr_from_address<f32>(ptr_address(alloc_bytes(8192 * 5 * 4)));
+        let noise: ptr<f32> = ptr_from_address<f32>(ptr_address(alloc_bytes(8192 * 4)));
+        // A 1 kHz tone at 48 kHz, in blocks of a millisecond.
+        var made: i64 = 0;
+        var at: i64 = 0;
+        while at < 4800 {
+            var k: i64 = 0;
+            while k < 48 {
+                from[(at + k) * 5 + 2] = f32(Maths::sin(6.283185307 * f64(at + k) / 48.0));
+                noise[k] = from[(at + k) * 5 + 2];
+                k += 1;
+            }
+            let count: i64 = c.resample(from, at, 48, noise);
+            k = 0;
+            while k < count {
+                // The window delays the sound by two frames.
+                let place: f64 = f64(made + k) * 1.003 - 2.0;
+                if place > 2.0 {
+                    let wanted: f64 = Maths::sin(6.283185307 * place / 48.0);
+                    near(wanted, f64(c.frames[k * 5 + 2]), 0.001);
+                    near(wanted, f64(c.drives[k]), 0.001);
+                }
+                k += 1;
+            }
+            made += count;
+            at += 48;
+        }
+        expect_true(made > 4783 && made < 4789);
+    }
 }

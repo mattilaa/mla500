@@ -121,12 +121,12 @@ sound is made just before it is needed and goes on when the display stalls.
 [BlackHole](https://github.com/ExistentialAudio/BlackHole) passes the sound to a recorder:
 
 ```sh
-build/mla500 --rom roms/kick.rom --df0 adfs/disk.adf --audio-device blackhole
+build/mla500 --rom roms/kick.rom --df0 adfs/disk.adf --audio-device speakers --audio-copy blackhole
 ```
 
-Then choose BlackHole as the microphone in the recorder. You do not hear it yourself: for that,
-make a Multi-Output Device of BlackHole and your speakers in Audio MIDI Setup, and use that
-device's name instead.
+Then choose BlackHole as the microphone in the recorder. `--audio-copy` plays the same sound to a
+second output, so you hear the game too. `--volume` changes only what you hear; the copy stays at
+full volume. `mla500cli audio-copy NAME` and `audio-copy off` work while the machine runs.
 
 ### Motion
 

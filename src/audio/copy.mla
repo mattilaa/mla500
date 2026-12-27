@@ -1,0 +1,193 @@
+/// \file copy.mla
+/// \brief A second sound output with the same sound, for example to record a game.
+///
+/// Every device has its own clock, so two of them drift apart. The copy gets its own mixer, and
+/// its sound is resampled by up to 0.3% to keep a steady number of frames waiting there.
+/// Core Audio converts between different sample rates.
+
+mod std::audio::controller;
+mod std::strbuf;
+mod amiga::sys;
+mod audio::mixer;
+use std::audio::controller::*;
+use std::strbuf::len;
+use amiga::sys::*;
+use audio::mixer::*;
+
+pub struct Copy {
+    var on: bool;
+    // Name of the device, or "" for none.
+    var chosen: str8;
+    var device: AudioController;
+    var mixer: Mixer;
+    var rate: f64;
+    // The last four frames of six numbers, and room for the resampled ones: channels, LED
+    // and the sound of the drives.
+    var window: ptr<f64>;
+    var frames: ptr<f32>;
+    var drives: ptr<f32>;
+    // Where the next frame lies between the two in the middle of the window.
+    var phase: f64;
+    // Smoothed frames left over, source frames for each new one, and when that was set.
+    var level: f64;
+    var step: f64;
+    // Frames to leave out because there are far too many, for example at the start.
+    var surplus: i64;
+    var last_check: i64;
+    var seen_gaps: i64;
+    var told_gaps: i64;
+    var clock: i64;
+};
+
+impl Copy {
+    /// @brief Frames to keep waiting. A recording does not need a small delay.
+    pub fn reserve() -> i64 {
+        return 512;
+    }
+
+    pub fn power_on(self: &mut Self) -> void {
+        self.chosen = "";
+        self.mixer.power_on();
+        unsafe {
+            self.window = ptr_from_address<f64>(ptr_address(alloc_bytes(4 * 6 * 8)));
+            self.frames = ptr_from_address<f32>(ptr_address(alloc_bytes(8192 * 5 * 4)));
+            self.drives = ptr_from_address<f32>(ptr_address(alloc_bytes(8192 * 4)));
+        }
+        self.step = 1.0;
+    }
+
+    /// @brief Open device number `id` for sound with `rate` frames a second. Returns an error
+    /// message or "".
+    pub fn open(self: &mut Self, id: i64, rate: f64) -> str8 {
+        self.close();
+        let opened: result<AudioController, str8> = AudioController::open_at_rate(id, 256, i64(rate));
+        if opened.is_err() {
+            return opened.unwrap_err();
+        }
+        self.device = opened.unwrap();
+        if self.device.load_processor(self.mixer.path()) != 0 {
+            self.device.close();
+            return "the audio processor does not load";
+        }
+        let gain: AudioEvent = AudioEvent { kind: AudioEventKind::MasterGain,
+            midi: AudioMidiEvent { channel: 0, note: 0, velocity: 0 }, source: 0, frame: -1, sample: 0, gain: 1.0 };
+        self.device.post(gain, 0);
+        if self.device.start() != 0 {
+            self.device.close();
+            return "the output device does not start";
+        }
+        self.rate = rate;
+        self.level = f64(Copy::reserve());
+        self.step = 1.0;
+        self.clock = -1;
+        self.on = true;
+        return "";
+    }
+
+    pub fn close(self: &mut Self) -> void {
+        if self.on {
+            self.device.close();
+        }
+        self.on = false;
+    }
+
+    /// @brief True if the device stopped since the last call.
+    pub fn stalled(self: &mut Self) -> bool {
+        let clock: i64 = self.device.frame_clock();
+        let same: bool = clock == self.clock;
+        self.clock = clock;
+        return same;
+    }
+
+    /// @brief How far the pitch of the copy is off, in cents.
+    pub fn cents(self: &Self) -> f64 {
+        return (self.step - 1.0) * 1731.0;
+    }
+
+    /// @brief Times the copy ran short since the last call.
+    pub fn take_gaps(self: &mut Self) -> i64 {
+        let count: i64 = self.mixer.gaps() - self.told_gaps;
+        self.told_gaps += count;
+        return count;
+    }
+
+    // Value `part` at `phase` between the second and third frame: a smooth curve through four.
+    fn between(self: &Self, part: i64) -> f64 {
+        unsafe {
+            let a: f64 = self.window[part];
+            let b: f64 = self.window[part + 6];
+            let c: f64 = self.window[part + 12];
+            let d: f64 = self.window[part + 18];
+            let t: f64 = self.phase;
+            return b + 0.5 * t * (c - a + t * (2.0 * a - 5.0 * b + 4.0 * c - d + t * (3.0 * (b - c) + d - a)));
+        }
+    }
+
+    /// @brief Resample `count` frames from Paula's ring of 8192, starting at frame `first`, and
+    /// as many of drive sound. Returns the number of new frames.
+    pub fn resample(self: &mut Self, from: ptr<f32>, first: i64, count: i64, noise: ptr<f32>) -> i64 {
+        var made: i64 = 0;
+        var k: i64 = 0;
+        unsafe {
+            while k < count {
+                var n: i64 = 0;
+                while n < 18 {
+                    self.window[n] = self.window[n + 6];
+                    n += 1;
+                }
+                n = 0;
+                while n < 5 {
+                    self.window[18 + n] = f64(from[((first + k) & 8191) * 5 + n]);
+                    n += 1;
+                }
+                self.window[23] = f64(noise[k]);
+                while self.phase < 1.0 && made < 8192 {
+                    n = 0;
+                    while n < 5 {
+                        self.frames[made * 5 + n] = f32(self.between(n));
+                        n += 1;
+                    }
+                    self.drives[made] = f32(self.between(5));
+                    made += 1;
+                    self.phase += self.step;
+                }
+                self.phase -= 1.0;
+                k += 1;
+            }
+        }
+        return made;
+    }
+
+    /// @brief Queue the same sound as the main output, with the settings of its mixer.
+    pub fn feed(self: &mut Self, main: ptr<i64>, from: ptr<f32>, first: i64, count: i64, noise: ptr<f32>) -> void {
+        if !self.on {
+            return;
+        }
+        self.mixer.match_settings(main);
+        let made: i64 = self.resample(from, first, count, noise);
+        let gaps: i64 = self.mixer.gaps();
+        if gaps != self.seen_gaps {
+            self.seen_gaps = gaps;
+            self.mixer.hold(Copy::reserve() + 256 - self.mixer.fill());
+        }
+        if self.surplus >= made {
+            self.surplus -= made;
+        } else if self.mixer.fill() < 8192 {
+            self.mixer.write(self.frames, 0, made, self.drives);
+        }
+        let now: i64 = Worker::now();
+        if now - self.last_check > 100000000 {
+            self.last_check = now;
+            let lowest: i64 = self.mixer.take_lowest();
+            if lowest < Mixer::ring_frames() {
+                self.level += (f64(lowest) - self.level) * 0.2;
+                if self.level > f64(Copy::reserve() + 480) {
+                    self.surplus = i64(self.level) - Copy::reserve();
+                    self.level = f64(Copy::reserve());
+                }
+                let extra: f64 = (self.level - f64(Copy::reserve())) * 0.00001;
+                self.step = 1.0 + (extra > 0.003 ? 0.003 : extra < -0.003 ? -0.003 : extra);
+            }
+        }
+    }
+}
