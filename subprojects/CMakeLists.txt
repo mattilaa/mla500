@@ -60,6 +60,12 @@ ExternalProject_Add(sdl
         -DSDL_CAMERA=OFF
         -DSDL_HAPTIC=OFF
         -DSDL_SENSOR=OFF
+        # libusb is under the LGPL. SDL would load it where Homebrew has it.
+        -DSDL_HIDAPI_LIBUSB=OFF
+        # mla500 draws with Metal.
+        -DSDL_VULKAN=OFF
+        -DSDL_OPENGL=OFF
+        -DSDL_OPENGLES=OFF
     BUILD_COMMAND ${CMAKE_COMMAND} --build <BINARY_DIR> --config Release --parallel
     INSTALL_COMMAND ${CMAKE_COMMAND} --install <BINARY_DIR> --config Release
     BUILD_BYPRODUCTS "${SDL_INSTALL_DIR}/lib/libSDL3.dylib"

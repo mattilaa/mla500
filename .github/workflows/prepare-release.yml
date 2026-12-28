@@ -1,0 +1,76 @@
+name: Prepare Release
+
+# Tests the tip of main and, if that passes, builds the macOS installer. It publishes nothing:
+# the Release workflow takes the package of a successful run. The package is not signed.
+on:
+  workflow_dispatch:
+
+concurrency:
+  # Not github.workflow: the called Build and Test uses that group.
+  group: prepare-release-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    name: Version and notes
+    runs-on: macos-26
+    timeout-minutes: 5
+    steps:
+      - name: Only main
+        if: github.ref_name != github.event.repository.default_branch
+        run: |
+          echo "::error::Run this workflow on the default branch."
+          exit 1
+
+      - name: Check out source
+        uses: actions/checkout@v7
+
+      - name: Check version.txt, the release notes and the tag
+        run: scripts/check_release.sh
+
+  test:
+    needs: check
+    uses: ./.github/workflows/build.yml
+
+  package:
+    name: macOS arm64 package
+    needs: test
+    runs-on: macos-26
+    timeout-minutes: 45
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install dependencies
+        run: brew install ninja llvm z3 zstd openssl@3
+
+      - name: Build
+        run: |
+          cmake -S . -B build -G Ninja -DMLA500_CPU_VECTORS=OFF
+          cmake --build build --parallel
+
+      - name: Build the package
+        run: packaging/macos/build_pkg.sh build build/release
+
+      - name: Install it and start the program
+        run: |
+          sudo installer -pkg build/release/*.pkg -target /
+          test "$(/usr/local/bin/mla500 --version)" = "mla500 $(cat version.txt)"
+
+      - name: Write the checksum
+        run: cd build/release && shasum -a 256 *.pkg | tee SHA256SUMS.txt
+
+      - name: Upload the package
+        uses: actions/upload-artifact@v7
+        with:
+          name: mla500-macos-arm64
+          path: |
+            build/release/*.pkg
+            build/release/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 30

@@ -1,54 +1,45 @@
 ---
 name: mla500-release
-description: Prepare and publish an mla500 patch (X.Y.Z+1, fixes only) or release (new minor or major version) as a version bump pull request, tag and GitHub release. Use only when the maintainer explicitly asks for a patch, release or version bump, not after ordinary changes.
+description: Publish a prepared mla500 release - tag the tested commit and create the GitHub release with its notes and macOS .pkg. Use only when the maintainer explicitly asks to make or publish a release or patch, not after ordinary changes.
 ---
 
-# Patch or release mla500
+# Publish a release
 
-Choose the version from the request:
-
-- **Patch**: `X.Y.Z` to `X.Y.(Z+1)`. Fixes only, no new features.
-- **Release**: `X.(Y+1).0` for new features, or `(X+1).0.0` when the maintainer asks for a major version.
-
-If a patch was requested but `git log vPREVIOUS..origin/main` contains new features, ask
-before continuing. With no earlier tag, use the whole history and ask which version to use.
-
-A request to prepare ends with the pull request in step 3. A request to publish covers
-all the steps. Check the open pull requests, tags and GitHub releases first and continue
-from where the work stands. Never move or reuse a published tag.
-
-## Prepare
-
-1. Create `release/X.Y.Z` from an up-to-date `origin/main`.
-2. Set the version in both places: `project(mla500 VERSION ...)` in `CMakeLists.txt` and the
-   `--version` text in `src/main.mla`. The `cli_version` test fails if they differ. Build,
-   and run the full `ctest` suite.
-3. Commit with the [mla500-commit skill](../mla500-commit/SKILL.md), push, and open a pull
-   request to `main`. Its body is the draft release notes: bulleted changes since the
-   previous tag, then known limits.
-
-## Publish
-
-4. Confirm that the pull request is `MERGED`. Merge it yourself only when asked to, and only
-   after CI passes. If it was closed without merging, stop and ask.
-5. Record the full merge commit SHA on `origin/main` and wait for its **Build and Test** run
-   to succeed.
-6. Tag that SHA and push only the tag:
+1. Find the successful **Prepare Release** run, from the
+   [mla500-prepare-release skill](../mla500-prepare-release/SKILL.md):
 
    ```sh
-   git tag -a vX.Y.Z SHA -m "mla500 X.Y.Z"
-   git push origin refs/tags/vX.Y.Z
+   gh run list --workflow prepare-release.yml --event workflow_dispatch --status success --limit 1 \
+     --json databaseId,headSha,createdAt,url
    ```
 
-7. Create the release from the reviewed notes:
+   Its `headSha` should be the tip of `origin/main`. If `main` has moved, ask whether to prepare
+   again or to publish without the newer changes. Without a run, prepare first.
+2. Check `gh release list` and `git ls-remote --tags origin`. If the version is released, report it
+   and stop.
+3. **Ask the maintainer before publishing.** Show the version, the commit, the link to the run, the
+   package and the full notes. Publishing cannot be taken back, so an earlier "make a release" is not
+   enough: wait for a yes to exactly this.
+4. Start the workflow with that run, and watch it:
 
    ```sh
-   gh release create vX.Y.Z --verify-tag --title "mla500 X.Y.Z" --notes-file FILE
+   gh workflow run release.yml --ref main -f run_id=RUN_ID
+   gh run list --workflow release.yml --limit 1
+   gh run watch RELEASE_RUN_ID --exit-status
    ```
 
-8. Report the version, tagged SHA, release URL and CI run.
+   It checks the run and the package again, tags the commit and creates the release. If it fails,
+   report why and ask before starting it again. Never make, move or delete the tag or the release by
+   hand.
+5. Verify that the tag points to `headSha`, and that the release has the notes, the `.pkg` and
+   `SHA256SUMS.txt`:
 
-Releases are source-only for now. Before attaching a binary, check `otool -L build/mla500`:
-mlang links programs to Homebrew's OpenSSL by absolute path, so the executable does not start
-on a Mac without it. Never attach a Kickstart ROM. Release notes follow the same rule as
-commits: no mention of AI assistants.
+   ```sh
+   git ls-remote origin 'refs/tags/vX.Y.Z^{}'
+   gh release view vX.Y.Z --json isDraft,isPrerelease,url,assets,body
+   ```
+
+6. Report the version, tagged SHA, release URL and package. The next step is the
+   [mla500-bump-version skill](../mla500-bump-version/SKILL.md).
+
+Never attach a Kickstart ROM or a disk image.

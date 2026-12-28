@@ -1,7 +1,10 @@
 cmake_minimum_required(VERSION 3.24)
 # All native programs are MLang, compiled by the toolchain in subprojects/, so
 # the top-level project needs no CMake language support.
-project(mla500 VERSION 0.1.0 LANGUAGES NONE)
+# version.txt holds the version of the next release, and src/version.mla the same.
+file(STRINGS version.txt MLA500_VERSION LIMIT_COUNT 1)
+set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS version.txt)
+project(mla500 VERSION ${MLA500_VERSION} LANGUAGES NONE)
 
 if(NOT CMAKE_HOST_SYSTEM_NAME STREQUAL "Darwin" OR
    NOT CMAKE_HOST_SYSTEM_PROCESSOR STREQUAL "arm64")
@@ -35,7 +38,8 @@ function(mla500_program name entry)
     file(MAKE_DIRECTORY "${workdir}")
     add_custom_command(
         OUTPUT "${output}" "${workdir}/mlang_commands.json"
-        COMMAND ${MLA500_MLANG} -O2 ${ARGN} -o "${output}" "${entry}"
+        # mlang links every program to Homebrew's OpenSSL, which none of them uses.
+        COMMAND ${MLA500_MLANG} -O2 -Wl,-dead_strip_dylibs ${ARGN} -o "${output}" "${entry}"
         DEPENDS mlang sdl "${MLANG_EXECUTABLE}" "${entry}" ${MLA500_SOURCES}
         WORKING_DIRECTORY "${workdir}"
         COMMENT "Compiling ${name}"

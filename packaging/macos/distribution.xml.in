@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- build_pkg.sh fills in the version and the oldest macOS. -->
+<installer-gui-script minSpecVersion="2">
+    <title>mla500 @VERSION@</title>
+    <welcome file="welcome.html" mime-type="text/html"/>
+    <license file="LICENSE.txt"/>
+    <conclusion file="conclusion.html" mime-type="text/html"/>
+    <domains enable_anywhere="false" enable_currentUserHome="false" enable_localSystem="true"/>
+    <options customize="never" require-scripts="false" hostArchitectures="arm64"/>
+    <volume-check>
+        <allowed-os-versions>
+            <os-version min="@MACOS@"/>
+        </allowed-os-versions>
+    </volume-check>
+    <choices-outline>
+        <line choice="mla500"/>
+    </choices-outline>
+    <choice id="mla500" title="mla500">
+        <pkg-ref id="com.github.mattilaa.mla500"/>
+    </choice>
+    <pkg-ref id="com.github.mattilaa.mla500" version="@VERSION@">mla500.pkg</pkg-ref>
+</installer-gui-script>

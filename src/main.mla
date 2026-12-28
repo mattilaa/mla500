@@ -17,6 +17,7 @@ mod audio::sound;
 mod demo;
 mod machine;
 mod emulator;
+mod version;
 use std::argparser::ArgParser;
 use std::argparser::ParseResult;
 use std::strbuf::len;
@@ -33,6 +34,7 @@ use audio::sound::*;
 use demo::*;
 use machine::*;
 use emulator::*;
+use version::release_version;
 
 struct Options {
     var look: Look;
@@ -104,7 +106,7 @@ fn main(argc: i32, args: list<str8>) -> i32 {
         return 0;
     }
     if r.flag("version") {
-        println!("mla500 0.1.0");
+        println!("mla500 {}", release_version());
         return 0;
     }
     var options: Options {};

@@ -1,0 +1,6 @@
+/// \file version.mla
+/// \brief The version of the next release. Set by scripts/bump_version.sh, as is version.txt.
+
+pub fn release_version() -> str8 {
+    return "0.1.0";
+}
