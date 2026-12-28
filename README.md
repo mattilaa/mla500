@@ -229,8 +229,7 @@ describe the process for people, are in `.agents/skills/`:
 - [mla500-release](.agents/skills/mla500-release/SKILL.md): tag and publish the prepared package
 - [mla500-bump-version](.agents/skills/mla500-bump-version/SKILL.md): set the version of the next release
 
-The release agent in `.claude/agents/` goes through the last four in that order, and asks the
-maintainer before every push, merge and publication.
+The last four belong to [Releases](#releases).
 
 ## Licences
 
@@ -240,14 +239,110 @@ installer includes SDL (zlib) with some code of others under similar terms: see
 
 ## Releases
 
-`version.txt` holds the version of the next release.
+### How it works
 
-1. Merge `release-notes/vX.Y.Z.md` into `main`.
-2. Run the **Prepare Release** workflow on `main`. It runs all tests, then builds an installer
-   (`.pkg`) for Macs with Apple silicon and tries it.
-3. Run the **Release** workflow with the number of that run. It tags the tested commit and publishes
-   the same package.
-4. Run `scripts/bump_version.sh` and merge the result.
+`version.txt` always holds the version of the **next** release. `src/version.mla` holds the same, for
+`mla500 --version`. A release goes through four steps:
 
-`packaging/macos/build_pkg.sh` builds the installer locally. It installs into `/usr/local` and is not
-signed.
+| Step | What happens | Result |
+| --- | --- | --- |
+| 1. Notes | the changes since the previous release are written down | `release-notes/vX.Y.Z.md` on `main` |
+| 2. Prepare | GitHub tests `main` and, only if that passes, builds the installer and tries it | a tested `.pkg`, not public yet |
+| 3. Release | GitHub tags the tested commit and publishes that same `.pkg` | tag `vX.Y.Z` and a GitHub release |
+| 4. Next version | `version.txt` moves on | ready for the next release |
+
+Steps 2 and 3 are the workflows **Prepare Release** and **Release**. Both are started by hand, so
+merging to `main` never makes a release. Nothing is built again in step 3: what was tested is what
+gets published.
+
+### Make a release
+
+You need write access to the repository, and [`gh`](https://cli.github.com) signed in with
+`gh auth login`. The example releases 0.1.0.
+
+**1. Write the notes.** Check the version, and what has changed since the last tag:
+
+```sh
+git switch main && git pull
+cat version.txt                                  # 0.1.0
+git log --no-merges --oneline v0.0.9..main       # leave out v0.0.9.. for the first release
+```
+
+If the version does not fit the changes, set another one, for example
+`scripts/bump_version.sh 0.2.0`. Fixes only: raise the last number. New features: raise the middle one.
+
+Write `release-notes/v0.1.0.md` with one `- ` bullet per change, and get it into `main`:
+
+```sh
+git switch -c release-notes/v0.1.0
+git add release-notes version.txt src/version.mla
+git commit -m "Add the release notes of 0.1.0" -m "- List the changes since the previous release"
+scripts/check_release.sh                         # prints 0.1.0, or what is missing
+git push -u origin release-notes/v0.1.0
+gh pr create --fill
+gh pr checks --watch                             # wait until it passes
+gh pr merge --merge
+```
+
+**2. Prepare.** This publishes nothing and can be repeated:
+
+```sh
+gh workflow run prepare-release.yml --ref main
+gh run list --workflow prepare-release.yml --limit 1        # shows the run number (ID)
+gh run watch RUN_ID --exit-status
+```
+
+To try the installer before it is public, download it. GitHub keeps it for 30 days:
+
+```sh
+gh run download RUN_ID --name mla500-macos-arm64 --dir /tmp/mla500-0.1.0
+open /tmp/mla500-0.1.0/mla500-0.1.0-macos-arm64.pkg
+```
+
+**3. Release.** This makes the release public. Use the run number of step 2:
+
+```sh
+gh workflow run release.yml --ref main -f run_id=RUN_ID
+gh run list --workflow release.yml --limit 1
+gh run watch RELEASE_RUN_ID --exit-status
+gh release view v0.1.0 --web
+```
+
+**4. Set the next version.** The script refuses until the tag of step 3 is on GitHub:
+
+```sh
+git switch main && git pull
+git switch -c bump/next-version
+scripts/bump_version.sh                          # 0.1.0 -> 0.1.1; or: minor, major
+git commit -am "Set the next version to 0.1.1" -m "- Update version.txt and src/version.mla"
+git push -u origin bump/next-version
+gh pr create --fill
+gh pr checks --watch
+gh pr merge --merge
+```
+
+GitHub needs a few seconds to start a run. If `gh pr checks` finds no checks, or `gh run list` shows
+an older run, wait a moment and repeat the command.
+
+The workflows can also be started on GitHub: **Actions**, the workflow, **Run workflow**. The run
+number is the last part of the address of a run.
+
+### With the release agent
+
+The release agent in `.claude/agents/` does the same. Ask it to "prepare a release" or "make a
+release". It asks you before every push, merge and publication, and continues where a release
+stopped.
+
+### If something goes wrong
+
+| Problem | What to do |
+| --- | --- |
+| Prepare Release says that notes are missing or the version is already released | finish step 1, or step 4 of the last release |
+| A test or the package fails | fix it on a branch, merge that, and repeat step 2 |
+| `main` has moved since step 2 | the release has the older, tested commit; repeat step 2 to include the rest |
+| Release stops halfway | start it again with the same run number; a tag that it made already is used again |
+| A published release has a bug | do not change it or its tag: fix the bug and release the next version |
+
+The installer needs an Apple silicon Mac with macOS 26 or later. It installs into `/usr/local` and is
+not signed, so macOS may block it at first: allow it under **System Settings > Privacy & Security**.
+`packaging/macos/build_pkg.sh` builds one locally for testing.
