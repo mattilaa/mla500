@@ -325,8 +325,9 @@ issue 17" or "decline issue 17". It asks you before every push, pull request and
 
 ### How it works
 
-`version.txt` always holds the version of the **next** release. `src/version.mla` holds the same, for
-`mla500 --version`. A release goes through four steps:
+`version.txt` always holds the version of the **next** release. `src/version.mla` holds the same, and
+`mla500 --version` prints it: it is built into the program, and a test compares the two. A release
+goes through four steps:
 
 | Step | What happens | Result |
 | --- | --- | --- |
@@ -368,6 +369,9 @@ gh pr create --fill
 gh pr checks --watch                             # wait until it passes
 gh pr merge --merge
 ```
+
+This check takes seconds: changes of only `.md` and `.txt` files are not built and tested, except
+`version.txt`, `CMakeLists.txt` and the list of CPU tests. Prepare Release always tests everything.
 
 **2. Prepare.** This publishes nothing and can be repeated:
 

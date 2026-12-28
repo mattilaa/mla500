@@ -27,16 +27,36 @@ jobs:
         uses: actions/checkout@v7
         with:
           persist-credentials: false
+          fetch-depth: 0
+
+      # Release notes and other documents need no build. The job still succeeds, so that a merge
+      # can wait for it. Runs started by hand and Prepare Release always build and test.
+      - name: See what changed
+        id: changes
+        env:
+          # A pull request is checked out merged into its base, the first parent.
+          BASE: ${{ github.event_name == 'pull_request' && 'HEAD^1' || github.event_name == 'push' && github.event.before || '' }}
+        run: |
+          build=yes
+          if [ -n "$BASE" ] && git cat-file -e "$BASE^{commit}" && scripts/only_documents.sh "$BASE"; then
+            build=no
+            echo "Only documents changed: nothing to build." | tee -a "$GITHUB_STEP_SUMMARY"
+          fi
+          echo "build=$build" >> "$GITHUB_OUTPUT"
 
       - name: Install dependencies
+        if: steps.changes.outputs.build == 'yes'
         run: brew install ninja llvm z3 zstd openssl@3
 
       - name: Configure
+        if: steps.changes.outputs.build == 'yes'
         run: cmake -S . -B build -G Ninja
 
       # Includes downloading and compiling the pinned mlang.
       - name: Build
+        if: steps.changes.outputs.build == 'yes'
         run: cmake --build build --parallel
 
       - name: Test
+        if: steps.changes.outputs.build == 'yes'
         run: ctest --test-dir build --output-on-failure --no-tests=error -j "$(sysctl -n hw.ncpu)"
