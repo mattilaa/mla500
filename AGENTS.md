@@ -8,6 +8,8 @@ Amiga 500 emulator for macOS on Apple Silicon, written in mlang and built with C
   assistant in commit messages or pull requests, including `Co-Authored-By` trailers.
 - Use the [mla500-merge skill](.agents/skills/mla500-merge/SKILL.md) to merge a branch into
   `main` when the maintainer asks. Merging never makes a release.
+- Use the [mla500-issue skill](.agents/skills/mla500-issue/SKILL.md) for GitHub issues. A pull request
+  that finishes one says `Closes #N`. Only the maintainer declines an issue.
 - Release only when the maintainer asks, in this order:
   [notes](.agents/skills/mla500-release-notes/SKILL.md),
   [prepare](.agents/skills/mla500-prepare-release/SKILL.md),

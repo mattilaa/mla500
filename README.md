@@ -222,6 +222,7 @@ describe the process for people, are in `.agents/skills/`:
 - [mla500-commit](.agents/skills/mla500-commit/SKILL.md): commit with a bulleted list of changes
 - [mla500-merge](.agents/skills/mla500-merge/SKILL.md): merge a branch into `main` after CI passes,
   without making a release
+- [mla500-issue](.agents/skills/mla500-issue/SKILL.md): create, resolve or decline a GitHub issue
 - [mla500-release-notes](.agents/skills/mla500-release-notes/SKILL.md): write the notes since the
   previous release
 - [mla500-prepare-release](.agents/skills/mla500-prepare-release/SKILL.md): run CI, then build the
@@ -230,6 +231,11 @@ describe the process for people, are in `.agents/skills/`:
 - [mla500-bump-version](.agents/skills/mla500-bump-version/SKILL.md): set the version of the next release
 
 The last four belong to [Releases](#releases).
+
+Wishes and bugs are [issues](https://github.com/mattilaa/mla500/issues). A pull request with the line
+`Closes #N` resolves issue N when it is merged, and the next release notes mention it. An issue that is
+declined is closed as "not planned" and stays out of them. `scripts/resolved_issues.sh` lists what the
+next release resolves. The agent in `.claude/agents/mla500-issues.md` does this work on request.
 
 ## Licences
 
@@ -266,6 +272,7 @@ You need write access to the repository, and [`gh`](https://cli.github.com) sign
 git switch main && git pull
 cat version.txt                                  # 0.1.0
 git log --no-merges --oneline v0.0.9..main       # leave out v0.0.9.. for the first release
+scripts/resolved_issues.sh v0.0.9                # resolved issues; put their numbers in the notes
 ```
 
 If the version does not fit the changes, set another one, for example
