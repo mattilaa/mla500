@@ -79,8 +79,8 @@ permission stays protected.
 
 ### Launcher
 
-`build/mla500launcher` is a menu in the terminal with all these options. It starts `mla500` and
-stays open. By default it uses a 32 frame audio buffer.
+`build/mla500launcher` is a menu in the terminal with all these options. It starts `mla500`, stays open,
+and comes back to the front when the game ends. By default it uses a 32 frame audio buffer.
 
 ```sh
 build/mla500launcher

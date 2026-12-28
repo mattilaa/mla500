@@ -48,5 +48,24 @@ echo keep > "$dir/other.mla500"
 preset "$1" --sync 55 --make-preset bad > /dev/null && fail "wrong option"
 preset "$1" --df1 missing.adf --make-preset bad > /dev/null && fail "missing disk"
 [ -e "$dir/bad.mla500" ] && fail "a preset with wrong options"
+
+# After a game the launcher comes back to the front, and says nothing unless mla500 failed.
+mkdir "$dir/bin"
+cp "$1/mla500launcher" "$dir/bin/"
+printf '#!/bin/sh\necho "$@" >> "%s/opened"\n' "$dir" > "$dir/bin/open"
+printf '#!/bin/sh\nsleep 0.3\n[ ! -e "%s/broken" ] || { echo "no such thing"; exit 1; }\n' "$dir" > "$dir/bin/mla500"
+chmod +x "$dir/bin/open" "$dir/bin/mla500"
+# play: open the preset, run the game, and quit. Prints what was on the screen.
+play() {
+    PATH="$dir/bin:$PATH" __CFBundleIdentifier=test.terminal TERM=xterm-256color /usr/bin/expect -c "
+        set timeout 10; set stty_init {rows 40 cols 120}
+        spawn $dir/bin/mla500launcher --preset $dir/adf.mla500
+        expect Launch; send r; expect {started}; expect -timeout 2 {no such thing}; send q; expect eof"
+}
+screen=$(play)
+[ "$(cat "$dir/opened" 2>/dev/null)" = "-b test.terminal" ] || fail "the launcher did not come back"
+[[ $screen == *started* && $screen != *"game ended"* ]] || fail "message after a game"
+touch "$dir/broken"
+[[ $(play) == *"no such thing"* ]] || fail "no reason for a failure"
 "$1/mla500launcher" < /dev/null 2>&1 | grep -q 'needs a terminal' || fail "no terminal"
 exit $failed

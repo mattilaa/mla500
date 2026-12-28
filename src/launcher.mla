@@ -79,13 +79,15 @@ fn sound_outputs() -> str8 {
 struct Game {
     var child: Child;
     var log: str8;
+    // The game has a window, which covers this terminal.
+    var windowed: bool;
 };
 
 impl Game {
     fn new() -> Game {
         let folder: str8 = env_var("TMPDIR");
         unsafe {
-            return Game { child: Child { handle: 0 },
+            return Game { child: Child { handle: 0 }, windowed: false,
                 log: format!("{}/mla500-launcher-{}.log", len(folder) > 0 ? folder : "/tmp", getpid()) };
         }
     }
@@ -104,6 +106,8 @@ impl Game {
             return;
         }
         self.child = begun.unwrap();
+        self.windowed = len(app.settings.get("headless")) == 3 && len(app.settings.get("screenshot")) == 0
+            && len(app.settings.get("trace")) == 1;
         app.running = true;
         app.say("started. mla500cli controls it, x stops it");
     }
@@ -116,6 +120,21 @@ impl Game {
         let lines: str8 = trim(text.unwrap());
         let mark: i64 = rfind(lines, "\n");
         return mark < 0 ? lines : sub(lines, mark + 1, len(lines) - mark - 1);
+    }
+
+    // Bring the terminal of this menu to the front again. macOS puts the identifier of the program
+    // that opened the terminal window into the environment.
+    fn come_back() -> void {
+        let terminal: str8 = env_var("__CFBundleIdentifier");
+        if len(terminal) == 0 {
+            return;
+        }
+        let begun: result<Child, str8> = spawn_inherit("/bin/sh",
+            ["-c", "open -b \"$0\" > /dev/null 2>&1 < /dev/null &", terminal]);
+        if begun.is_ok() {
+            let child: Child = begun.unwrap();
+            child.wait();
+        }
     }
 
     // Returns true if the game ended.
@@ -131,13 +150,16 @@ impl Game {
             }
             let line: str8 = self.last_line();
             if state.status.success() == 1 || state.status.signaled() == 1 {
-                app.say("the game ended");
+                app.say("");
             } else {
                 app.complain(len(line) > 0 ? line : "mla500 failed");
             }
         }
         self.child.close();
         app.running = false;
+        if self.windowed {
+            Game::come_back();
+        }
         return true;
     }
 
