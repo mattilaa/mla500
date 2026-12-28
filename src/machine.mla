@@ -37,6 +37,10 @@ pub struct Machine {
     var worker: Worker;
     var pacer: Pacer;
     var stopping: bool;
+    // Copy of a disk image, to write it to its file without holding the lock.
+    var spare: ptr<u8>;
+    // Drives whose lost writes were reported.
+    var lost_told: fixedarray<bool, 4>;
     // Number of disk changes so far, and the frame of the last one.
     var changes_seen: i64;
     var changed_at: i64;

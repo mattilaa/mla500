@@ -7,12 +7,14 @@ mod amiga::sys;
 mod amiga::bus;
 mod amiga::custom;
 mod amiga::floppy;
+mod amiga::adf;
 use std::testing::*;
 use std::strbuf::len;
 use amiga::sys::*;
 use amiga::bus::*;
 use amiga::custom::*;
 use amiga::floppy::*;
+use amiga::adf::*;
 
 fn same(expected: u32, actual: u32) -> void {
     expect_eq_i64(i64(expected), i64(actual));
@@ -277,4 +279,206 @@ fn test_polled_bytes_and_stopping() -> void {
     b.poke16(0xDFF024u32, 0x4000u32);
     same(0u32, b.peek16(0xDFF01Au32) & 0x4000u32);
     same(0u32, b.peek16(0xDFF01Eu32) & 2u32);
+}
+
+// ---- writing ----
+
+// Put track 5 of another disk, with other contents, into chip RAM and write it to DF0 by DMA.
+// `shift`: bits by which it is not aligned to words. `flip`: destroys the data of sector 0.
+fn write_track(b: &mut Bus, shift: u32, flip: bool) -> void {
+    let other: ptr<u8> = alloc_bytes(901120);
+    var k: i64 = 0;
+    while k < 901120 {
+        unsafe {
+            other[k] = u8(noise(k + 77));
+        }
+        k += 1;
+    }
+    b.custom.disk.drives[1].image = other;
+    b.custom.disk.drives[1].encode_track(5u32);
+    k = 0;
+    while k < 6334 {
+        let next: u32 = b.custom.disk.drives[1].word_at(k == 6333 ? 0 : k + 1);
+        let both: u32 = (b.custom.disk.drives[1].word_at(k) << 16) | next;
+        b.poke16(0x10000u32 + u32(k) * 2u32, (both >> (16u32 - shift)) & 0xFFFFu32);
+        k += 1;
+    }
+    if flip {
+        b.poke16(0x10000u32 + 200u32, b.peek16(0x10000u32 + 200u32) ^ 0x0044u32);
+    }
+    lines(&mut b, 0x73u32);
+    step(&mut b, 0x71u32);
+    step(&mut b, 0x71u32);
+    b.poke16(0xDFF096u32, 0x8210u32);
+    b.poke16(0xDFF020u32, 0x0001u32);
+    b.poke16(0xDFF022u32, 0x0000u32);
+    b.idle(20000u32);
+    b.poke16(0xDFF024u32, 0xC000u32 | 6334u32);
+    b.poke16(0xDFF024u32, 0xC000u32 | 6334u32);
+    let start: i64 = b.cycles;
+    var looked: bool = false;
+    while (b.peek16(0xDFF01Eu32) & 2u32) == 0u32 {
+        b.idle(2u32);
+        if !looked && b.cycles - start > 700000 {
+            // Saving in the middle of a write does no harm.
+            looked = true;
+            b.custom.disk.drives[0].store_track(false);
+            expect_false(b.custom.disk.drives[0].lost);
+        }
+    }
+    let took: i64 = (b.cycles - start) / 454;
+    expect_true(took >= 3123 && took < 3127);
+}
+
+// How many of the 160 tracks of DF0 are as before, and whether sector `sector` of track 5 is new.
+fn tracks_kept(b: &Bus) -> i64 {
+    var kept: i64 = 0;
+    var track: i64 = 0;
+    while track < 160 {
+        var same_bytes: i64 = 0;
+        var k: i64 = track * 5632;
+        while k < track * 5632 + 5632 {
+            unsafe {
+                same_bytes += u32(b.custom.disk.drives[0].image[k]) == noise(k) ? 1 : 0;
+            }
+            k += 1;
+        }
+        kept += same_bytes == 5632 ? 1 : 0;
+        track += 1;
+    }
+    return kept;
+}
+
+fn new_sectors(b: &Bus) -> i64 {
+    var count: i64 = 0;
+    var sector: i64 = 0;
+    while sector < 11 {
+        var same_bytes: i64 = 0;
+        var k: i64 = (55 + sector) * 512;
+        while k < (55 + sector) * 512 + 512 {
+            unsafe {
+                same_bytes += u32(b.custom.disk.drives[0].image[k]) == noise(k + 77) ? 1 : 0;
+            }
+            k += 1;
+        }
+        count += same_bytes == 512 ? 1 : 0;
+        sector += 1;
+    }
+    return count;
+}
+
+#[test]
+fn test_write_track() -> void {
+    var b: Bus = machine();
+    b.custom.disk.drives[0].protected = false;
+    write_track(&mut b, 0u32, false);
+    expect_eq_i64(159, tracks_kept(&b));
+    expect_eq_i64(11, new_sectors(&b));
+    expect_true(b.custom.disk.drives[0].dirty);
+    expect_false(b.custom.disk.drives[0].lost);
+}
+
+#[test]
+fn test_write_track_between_words() -> void {
+    var b: Bus = machine();
+    b.custom.disk.drives[0].protected = false;
+    write_track(&mut b, 5u32, false);
+    expect_eq_i64(159, tracks_kept(&b));
+    expect_eq_i64(11, new_sectors(&b));
+}
+
+#[test]
+fn test_write_bad_sector() -> void {
+    // A sector with a wrong checksum does not reach the image. The others do.
+    var b: Bus = machine();
+    b.custom.disk.drives[0].protected = false;
+    write_track(&mut b, 0u32, true);
+    expect_eq_i64(159, tracks_kept(&b));
+    expect_eq_i64(10, new_sectors(&b));
+    expect_true(b.custom.disk.drives[0].lost);
+}
+
+#[test]
+fn test_write_protection() -> void {
+    var b: Bus = machine();
+    b.custom.disk.drives[0].protected = true;
+    write_track(&mut b, 0u32, false);
+    expect_eq_i64(160, tracks_kept(&b));
+    expect_false(b.custom.disk.drives[0].dirty);
+}
+
+#[test]
+fn test_write_other_format() -> void {
+    // Not AmigaDOS: the track keeps it until the head moves, and the image stays the same.
+    var b: Bus = machine();
+    b.custom.disk.drives[0].protected = false;
+    lines(&mut b, 0x77u32);
+    b.idle(20000u32);
+    b.poke16(0xDFF096u32, 0x8210u32);
+    b.poke16(0xDFF020u32, 0x0001u32);
+    b.poke16(0xDFF022u32, 0x0000u32);
+    b.poke16(0xDFF024u32, 0xC000u32 | 6334u32);
+    b.poke16(0xDFF024u32, 0xC000u32 | 6334u32);
+    while (b.peek16(0xDFF01Eu32) & 2u32) == 0u32 {
+        b.idle(2u32);
+    }
+    expect_eq_i64(160, tracks_kept(&b));
+    expect_true(b.custom.disk.drives[0].lost);
+    expect_false(b.custom.disk.drives[0].dirty);
+    same(0u32, b.custom.disk.drives[0].word_at(100));
+}
+
+#[test]
+fn test_saving() -> void {
+    remove_file("saves.adf");
+    expect_true(len(Adf::create("saves.adf", "Saves")) == 0);
+    expect_true(len(Adf::create("saves.adf", "")) > 0);
+    var b: Bus = Bus::amiga(false);
+    expect_true(len(b.custom.disk.drives[0].insert("saves.adf")) == 0);
+    expect_true(b.custom.disk.drives[0].protected);
+    b.custom.disk.drives[0].changed = false;
+    expect_true(len(b.custom.disk.protect(0, false)) == 0);
+    // As if the disk was taken out to move the tab.
+    expect_true(b.custom.disk.drives[0].changed);
+    // Only one drive can write to a file.
+    b.custom.disk.connect(1, true);
+    expect_true(len(b.custom.disk.drives[1].insert("./saves.adf")) == 0);
+    expect_true(len(b.custom.disk.protect(1, false)) > 0);
+    b.custom.disk.drives[0].encode_track(3u32);
+    unsafe {
+        b.custom.disk.drives[0].image[3 * 5632 + 9] = 42u8;
+    }
+    b.custom.disk.drives[0].write_word(6333, 0xAAAAu32);
+    expect_true(len(b.custom.disk.drives[0].save()) == 0);
+    expect_false(b.custom.disk.drives[0].dirty);
+    let data: ptr<u8> = alloc_bytes(901121);
+    expect_eq_i64(901120, read_file("saves.adf", data, 901121));
+    unsafe {
+        // The track, encoded before the image was changed here, is what counts.
+        same(0u32, u32(data[3 * 5632 + 9]));
+        // "DOS", the checksums of the root and bitmap blocks, and the name.
+        same(0x44u32, u32(data[0]));
+        same(5u32, u32(data[880 * 512 + 432]));
+        same(83u32, u32(data[880 * 512 + 433]));
+    }
+    var block: i64 = 880;
+    while block < 882 {
+        var sum: u32 = 0u32;
+        var k: i64 = 0;
+        while k < 512 {
+            unsafe {
+                sum = sum + (u32(data[block * 512 + k]) << u32(24 - (k & 3) * 8));
+            }
+            k += 1;
+        }
+        same(0u32, sum);
+        block += 1;
+    }
+    // A failed save keeps the changes.
+    b.custom.disk.drives[0].dirty = true;
+    remove_file("saves.adf");
+    expect_true(len(b.custom.disk.drives[0].save()) > 0);
+    expect_true(b.custom.disk.drives[0].dirty);
+    expect_true(len(b.custom.disk.drives[0].insert("saves.adf")) > 0);
+    expect_true(b.custom.disk.drives[0].inserted);
 }
