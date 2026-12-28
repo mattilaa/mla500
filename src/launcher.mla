@@ -216,12 +216,42 @@ fn run(app: &mut App) -> i32 {
     return 0;
 }
 
+// Let mla500 write a preset from its own options, so that both programs make the same one.
+fn make_preset(args: list<str8>) -> i32 {
+    var words: list<str8> = [];
+    var n: i64 = 1;
+    while n < args.len() {
+        words.push(args[n]);
+        n += 1;
+    }
+    let begun: result<Child, str8> = spawn_inherit(emulator_path(), words);
+    if begun.is_err() {
+        eprintln!("error: cannot start mla500: {}", begun.unwrap_err());
+        return 1;
+    }
+    var child: Child = begun.unwrap();
+    let ended: result<ExitStatus, str8> = child.wait();
+    if ended.is_err() {
+        return 1;
+    }
+    let status: ExitStatus = ended.unwrap();
+    return status.code();
+}
+
 fn main(argc: i32, args: list<str8>) -> i32 {
     var ap: ArgParser = ArgParser::new("mla500launcher", "Choose the options of mla500 in a menu, and start it.");
     ap.option("preset", "p", "Open this preset (.mla500)", "");
     ap.option("rom", "", "Kickstart ROM image to begin with", "");
     ap.option("df0", "", "Disk to begin with", "");
     ap.flag("print", "", "Print the mla500 command of the preset instead of opening the menu");
+    ap.option("make-preset", "", "Write a preset instead of opening the menu. Takes all options of mla500, such as --cpu-speed", "");
+    var k: i64 = 1;
+    while k < i64(argc) {
+        if starts_with(args[k], "--make-preset") == 1 {
+            return make_preset(args);
+        }
+        k += 1;
+    }
     let r: ParseResult = ap.parse(argc, args);
     if r.help_requested() {
         ap.print_help();

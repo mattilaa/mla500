@@ -98,6 +98,15 @@ build/mla500launcher --preset adfs/game.mla500
 | o, s | open or save a preset |
 | q | quit; a running game goes on |
 
+`--make-preset` turns a command that works well into a preset, instead of starting the machine:
+
+```sh
+build/mla500 --rom roms/kick.rom --df0 adfs/game.adf --cpu-speed 4 --fullscreen --make-preset adfs/game.mla500
+```
+
+`mla500launcher --make-preset` takes the same options and does the same. Options that are not in the
+command get the values that `mla500` uses. An existing preset is replaced.
+
 A preset (`.mla500`) is a text file with all settings of a game. The launcher suggests the name and
 folder of the disk in DF0, and Git ignores these files. In the dialogs, Tab moves between the path,
 the folders, the files and the OK and Cancel buttons. `mla500cli` works with the running game as usual.
