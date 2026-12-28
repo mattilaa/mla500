@@ -344,7 +344,7 @@ gh pr create --title "Write to ADF disks" --body "- Save disk writes to the ADF 
 
 Closes #17"
 gh pr checks --watch                             # wait until it passes
-gh pr merge --merge
+gh pr merge --merge --admin
 ```
 
 Merging closes the issue. Do not close it by hand as completed: the release notes would miss it. Write
@@ -388,7 +388,8 @@ gets published.
 ### Make a release
 
 Only the owner of the repository can do this: GitHub refuses changes of `main` and of tags by anyone
-else, and the workflows stop for them. You need [`gh`](https://cli.github.com), signed in with
+else, and the workflows stop for them. `--admin` in the merge commands uses
+the owner's right, and also skips the check for CI, so merge only after CI has passed. You need [`gh`](https://cli.github.com), signed in with
 `gh auth login`. The example releases 0.1.0.
 
 **1. Write the notes.** Check the version, and what has changed since the last tag:
@@ -413,7 +414,7 @@ scripts/check_release.sh                         # prints 0.1.0, or what is miss
 git push -u origin release-notes/v0.1.0
 gh pr create --fill
 gh pr checks --watch                             # wait until it passes
-gh pr merge --merge
+gh pr merge --merge --admin
 ```
 
 This check takes seconds: changes of only `.md` and `.txt` files are not built and tested, except
@@ -453,7 +454,7 @@ git commit -am "Set the next version to 0.1.1" -m "- Update version.txt and src/
 git push -u origin bump/next-version
 gh pr create --fill
 gh pr checks --watch
-gh pr merge --merge
+gh pr merge --merge --admin
 ```
 
 GitHub needs a few seconds to start a run. If `gh pr checks` finds no checks, or `gh run list` shows
