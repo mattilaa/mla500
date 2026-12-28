@@ -1,0 +1,93 @@
+name: Release
+
+# Started by hand. Publishes the package of a successful Prepare Release run: tags the commit
+# that was tested and makes the GitHub release with release-notes/vX.Y.Z.md. Builds nothing.
+on:
+  workflow_dispatch:
+    inputs:
+      run_id:
+        description: Number of the successful Prepare Release run (the last part of its URL)
+        required: true
+        type: string
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    name: Tag and publish
+    runs-on: macos-26
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      actions: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      RUN_ID: ${{ inputs.run_id }}
+      MAIN: ${{ github.event.repository.default_branch }}
+    steps:
+      - name: Check the Prepare Release run
+        id: run
+        run: |
+          [[ $RUN_ID =~ ^[0-9]+$ ]] || { echo "::error::run_id must be a number."; exit 1; }
+          run=$(gh api "repos/$GH_REPO/actions/runs/$RUN_ID" \
+            --jq '[.path, .event, .conclusion, .head_branch, .head_repository.full_name] | join(" ")')
+          wanted=".github/workflows/prepare-release.yml workflow_dispatch success $MAIN $GH_REPO"
+          if [ "$run" != "$wanted" ]; then
+            echo "::error::Run $RUN_ID is not a successful Prepare Release run on $MAIN: $run"
+            exit 1
+          fi
+          echo "sha=$(gh api "repos/$GH_REPO/actions/runs/$RUN_ID" --jq .head_sha)" >> "$GITHUB_OUTPUT"
+
+      - name: Check out the tested commit
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ steps.run.outputs.sha }}
+          fetch-depth: 0
+
+      - name: Check version.txt, the release notes and the tag
+        id: version
+        run: |
+          git merge-base --is-ancestor HEAD "origin/$MAIN" || { echo "::error::The commit is not on $MAIN."; exit 1; }
+          version=$(scripts/check_release.sh)
+          if gh release view "v$version" > /dev/null 2>&1; then
+            echo "::error::mla500 $version is already published."
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Download the tested package
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          gh run download "$RUN_ID" --name mla500-macos-arm64 --dir "$RUNNER_TEMP/release"
+          cd "$RUNNER_TEMP/release"
+          test -f "mla500-$VERSION-macos-arm64.pkg"
+          shasum -a 256 -c SHA256SUMS.txt
+
+      - name: Tag and publish
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          tag=v$VERSION
+          package=$RUNNER_TEMP/release/mla500-$VERSION-macos-arm64.pkg
+          notes=$RUNNER_TEMP/notes.md
+          {
+            cat "release-notes/$tag.md"
+            printf '\n## Install\n\nFor Macs with Apple silicon: open `%s`. It installs into `/usr/local/bin`. Kickstart is not included.\n' "$(basename "$package")"
+            printf '\nThe package is not signed. If macOS refuses to open it, allow it under System Settings > Privacy & Security.\n'
+          } > "$notes"
+          # The tag exists already if an earlier attempt stopped here.
+          if [ -z "$(git ls-remote --tags origin "refs/tags/$tag")" ]; then
+            git -c user.name='github-actions[bot]' \
+              -c user.email='41898282+github-actions[bot]@users.noreply.github.com' \
+              tag -a "$tag" -m "mla500 $VERSION"
+            git push origin "refs/tags/$tag"
+          fi
+          gh release create "$tag" "$package" "$RUNNER_TEMP/release/SHA256SUMS.txt" --verify-tag \
+            --title "mla500 $VERSION" --notes-file "$notes"

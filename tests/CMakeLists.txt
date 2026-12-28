@@ -35,6 +35,9 @@ set_tests_properties(cli_bad_disk PROPERTIES LABELS unit
 add_test(NAME cli_version COMMAND "${CMAKE_BINARY_DIR}/mla500" --version)
 set_tests_properties(cli_version PROPERTIES LABELS unit PASS_REGULAR_EXPRESSION "^mla500 ${PROJECT_VERSION}\n")
 
+add_test(NAME release_scripts COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/release_test.sh" "${PROJECT_SOURCE_DIR}/scripts")
+set_tests_properties(release_scripts PROPERTIES LABELS unit)
+
 mla500_program(cpu_bench "${CMAKE_CURRENT_SOURCE_DIR}/cpu_bench.mla")
 
 if(MLA500_CPU_VECTORS)
