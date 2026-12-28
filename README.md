@@ -388,9 +388,9 @@ gets published.
 ### Make a release
 
 Only the owner of the repository can do this: GitHub refuses changes of `main` and of tags by anyone
-else, and the workflows stop for them. `--admin` in the merge commands uses
-the owner's right, and also skips the check for CI, so merge only after CI has passed. You need [`gh`](https://cli.github.com), signed in with
-`gh auth login`. The example releases 0.1.0.
+else, and the workflows stop for them. `--admin` in the merge commands uses the owner's right. It also
+skips the check for CI, so merge only after CI has passed. You need [`gh`](https://cli.github.com), signed
+in with `gh auth login`. The example releases 0.1.0.
 
 **1. Write the notes.** Check the version, and what has changed since the last tag:
 
