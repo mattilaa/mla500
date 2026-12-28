@@ -146,7 +146,8 @@ pub struct Games {
 
 impl Games {
     fn built_in() -> str8 {
-        return "d24ec1165b4f6f97\t4\tBoulder Dash (1993)\n";
+        // The second one is patched to draw a new picture for every frame.
+        return "d24ec1165b4f6f97\t4\tBoulder Dash (1993)\n68ed7159e0927a94\t4\tBoulder Dash (1993), smooth\n";
     }
 
     /// @brief The user's own list. MLA500_SETTINGS names another folder for it.
