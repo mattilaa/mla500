@@ -4,11 +4,19 @@
 /// The disk turns at 300 rpm. Paula writes a bit in seven colour clocks, so on a disk from a PAL
 /// Amiga a byte of MFM data passes the head every 56 clocks, and a track is 12668 bytes. The
 /// textbook 2 us per bit (12500 bytes) is 1.3% too slow: Pinball Dreams, which allows the
-/// vertical blank interrupt just before it has a handler, then always crashed. Tracks are encoded from the image when the head reaches them, so
-/// software sees the same bit stream as from a real AmigaDOS disk. Disks are write
-/// protected: disk writes take their time but change nothing.
+/// vertical blank interrupt just before it has a handler, then always crashed. Tracks are encoded
+/// from the image when the head reaches them, so software sees the same bit stream as from a real
+/// AmigaDOS disk.
+///
+/// Writing changes the track under the head. When it ends, the sectors on the track are decoded into
+/// the image, which `save` or the main loop writes to the file. An image holds only AmigaDOS sectors:
+/// anything else is lost when the head leaves the track. Disks are write protected until
+/// `protect(false)`; then writes take their time but change nothing.
 
+mod std::strbuf;
 mod amiga::sys;
+use std::strbuf::len;
+use std::strbuf::eq;
 use amiga::sys::*;
 
 pub struct Drive {
@@ -29,6 +37,18 @@ pub struct Drive {
     // A buffer of its own: mlang takes minutes to compile structures with large arrays.
     var track: ptr<u16>;
     var track_number: u32;
+    // The write protection tab. Closed for every disk that is inserted.
+    var protected: bool;
+    // The track was written to and is not decoded yet.
+    var touched: bool;
+    // The image differs from the file, since when, and when a track was last written, in ns.
+    var dirty: bool;
+    var dirty_since: i64;
+    var written_at: i64;
+    // Something was written that an ADF file cannot hold.
+    var lost: bool;
+    // When to try again after saving failed, or 0.
+    var retry_at: i64;
 };
 
 impl Drive {
@@ -38,11 +58,12 @@ impl Drive {
         }
         self.track_number = 0xFFFFu32;
         self.changed = true;
+        self.protected = true;
         self.path = "";
     }
 
     /// @brief Insert an 880 KB ADF image. Returns an error message or "". On an error the
-    /// disk that was in the drive stays there.
+    /// disk that was in the drive stays there. The new one is write protected.
     pub fn insert(self: &mut Self, path: str8) -> str8 {
         let buffer: ptr<u8> = alloc_bytes(901121);
         let size: i64 = read_file(path, buffer, 901121);
@@ -50,10 +71,17 @@ impl Drive {
             free_bytes(buffer);
             return size < 0 ? "cannot open the file" : "not an 880 KB ADF disk image";
         }
+        let problem: str8 = self.save();
+        if len(problem) > 0 {
+            free_bytes(buffer);
+            return format!("the disk in the drive could not be saved: {}", problem);
+        }
         if self.inserted {
             free_bytes(self.image);
         }
         self.image = buffer;
+        self.protected = true;
+        self.lost = false;
         self.inserted = true;
         self.changed = true;
         self.track_number = 0xFFFFu32;
@@ -62,15 +90,53 @@ impl Drive {
         return "";
     }
 
+    /// @brief Take the disk out. Call `save` first: changes that are not saved are lost.
     pub fn eject(self: &mut Self) -> void {
         if self.inserted {
             free_bytes(self.image);
             self.changes += 1;
         }
         self.inserted = false;
+        self.touched = false;
+        self.dirty = false;
         self.changed = true;
         self.track_number = 0xFFFFu32;
         self.path = "";
+    }
+
+    /// @brief Close or open the write protection tab. The Amiga looks at it when a disk goes in, so
+    /// this counts as taking the disk out and in again. Returns an error message or "".
+    pub fn protect(self: &mut Self, on: bool) -> str8 {
+        if !self.inserted {
+            return "the drive is empty";
+        }
+        if !on && !can_write(self.path) {
+            return "the file is write protected";
+        }
+        if on != self.protected {
+            self.store_track(true);
+            self.protected = on;
+            self.changed = true;
+            self.changes += 1;
+        }
+        return "";
+    }
+
+    /// @brief True if it is time to save: a second after the last write, or ten after the first.
+    pub fn wants_saving(self: &Self, now: i64) -> bool {
+        return self.dirty && now >= self.retry_at
+            && (now - self.written_at > 1000000000 || now - self.dirty_since > 10000000000);
+    }
+
+    /// @brief Write changes to the file now. Returns an error message or "".
+    pub fn save(self: &mut Self) -> str8 {
+        self.store_track(false);
+        if !self.dirty {
+            return "";
+        }
+        let problem: str8 = replace_file(real_path(self.path), self.image, 901120);
+        self.dirty = len(problem) > 0;
+        return problem;
     }
 
     fn set_motor(self: &mut Self, on: bool) -> void {
@@ -97,7 +163,7 @@ impl Drive {
         // which is low, for a 3.5 inch drive.
         let ready: bool = self.motor ? self.inserted && self.spinning > 6000u32 : external;
         return (ready ? 0x20u32 : 0u32) | (self.cylinder == 0u32 ? 0x10u32 : 0u32)
-            | (self.inserted ? 0x08u32 : 0u32) | (self.changed ? 0x04u32 : 0u32);
+            | (self.inserted && self.protected ? 0x08u32 : 0u32) | (self.changed ? 0x04u32 : 0u32);
     }
 
     // ---- MFM ----
@@ -177,6 +243,99 @@ impl Drive {
         }
     }
 
+    // ---- writing ----
+
+    /// @brief Put a word on the track under the head.
+    pub fn write_word(self: &mut Self, at: i64, value: u32) -> void {
+        self.set_word(at, value);
+        self.touched = true;
+    }
+
+    // 16 bits that begin anywhere: software may write sectors that are not aligned to words.
+    fn bits(self: &Self, from: i64) -> u32 {
+        let at: i64 = from % 101344;
+        let shift: u32 = u32(at & 15);
+        let word: i64 = at >> 4;
+        let both: u32 = (self.word_at(word) << 16) | self.word_at(word == 6333 ? 0 : word + 1);
+        return (both >> (16u32 - shift)) & 0xFFFFu32;
+    }
+
+    // The data bits of a long whose odd bits begin at `odd` and the even ones at `even`.
+    fn long_at(self: &Self, odd: i64, even: i64) -> u32 {
+        let high: u32 = ((self.bits(odd) & 0x5555u32) << 1) | (self.bits(even) & 0x5555u32);
+        let low: u32 = ((self.bits(odd + 16) & 0x5555u32) << 1) | (self.bits(even + 16) & 0x5555u32);
+        return (high << 16) | low;
+    }
+
+    fn checksum(self: &Self, from: i64, longs: i64) -> u32 {
+        var sum: u32 = 0u32;
+        var k: i64 = 0;
+        while k < longs {
+            sum = sum ^ ((self.bits(from + k * 32) << 16) | self.bits(from + k * 32 + 16));
+            k += 1;
+        }
+        return sum & 0x55555555u32;
+    }
+
+    // Decode the sector whose header begins at bit `at`, after its sync mark, into the image.
+    // Returns its number, or -1 if it is not a correct sector of this track.
+    fn decode_sector(self: &mut Self, at: i64) -> i64 {
+        let info: u32 = self.long_at(at, at + 32);
+        let sector: u32 = (info >> 8) & 255u32;
+        if (info >> 24) != 255u32 || ((info >> 16) & 255u32) != self.track_number || sector >= 11u32
+            || self.long_at(at + 320, at + 352) != self.checksum(at, 10)
+            || self.long_at(at + 384, at + 416) != self.checksum(at + 448, 256) {
+            return -1;
+        }
+        let into: i64 = i64(self.track_number * 11u32 + sector) * 512;
+        var k: i64 = 0;
+        while k < 128 {
+            let value: u32 = self.long_at(at + 448 + k * 32, at + 4544 + k * 32);
+            unsafe {
+                self.image[into + k * 4] = u8(value >> 24);
+                self.image[into + k * 4 + 1] = u8((value >> 16) & 255u32);
+                self.image[into + k * 4 + 2] = u8((value >> 8) & 255u32);
+                self.image[into + k * 4 + 3] = u8(value & 255u32);
+            }
+            k += 1;
+        }
+        return i64(sector);
+    }
+
+    /// @brief Take the sectors of a track that was written to into the image. `ended`: false if
+    /// more may come, so that incomplete sectors are no loss.
+    pub fn store_track(self: &mut Self, ended: bool) -> void {
+        if !self.touched {
+            return;
+        }
+        self.touched = false;
+        var found: u32 = 0u32;
+        if self.track_number < 160u32 {
+            // Look for two sync words in a row at every bit, also across the end of the track.
+            var last: u32 = (self.word_at(6332) << 16) | self.word_at(6333);
+            var k: i64 = 0;
+            while k < 6334 {
+                let word: u32 = self.word_at(k);
+                var b: i64 = 0;
+                while b < 16 {
+                    last = (last << 1) | ((word >> u32(15 - b)) & 1u32);
+                    if last == 0x44894489u32 {
+                        let sector: i64 = self.decode_sector(k * 16 + b + 1);
+                        found = sector < 0 ? found : found | (1u32 << u32(sector));
+                    }
+                    b += 1;
+                }
+                k += 1;
+            }
+        }
+        self.lost = self.lost || (ended && found != 0x7FFu32);
+        if found != 0u32 {
+            self.written_at = Worker::now();
+            self.dirty_since = self.dirty ? self.dirty_since : self.written_at;
+            self.dirty = true;
+        }
+    }
+
     pub fn encode_track(self: &mut Self, number: u32) -> void {
         self.track_number = number;
         var k: i64 = 0;
@@ -215,6 +374,7 @@ pub struct Floppy {
     var dma: bool;
     var writing: bool;
     var synced: bool;
+    // Words that wait for a DMA slot. When writing, their places on the track.
     var queue: fixedarray<u16, 4>;
     var queued: u32;
     var data: u32;
@@ -246,6 +406,7 @@ impl Floppy {
 
     /// @brief RESET line: stops the controller. The drives keep their state.
     pub fn reset(self: &mut Self) -> void {
+        self.end_write();
         self.dma = false;
         self.length_armed = false;
         self.queued = 0u32;
@@ -298,6 +459,20 @@ impl Floppy {
             self.drives[n].set_motor(false);
             self.update_active();
         }
+    }
+
+    /// @brief Close or open the write protection tab of the disk in a drive. Returns an error
+    /// message or "". Two drives cannot write to one file.
+    pub fn protect(self: &mut Self, n: i64, on: bool) -> str8 {
+        var k: i64 = 0;
+        while k < 4 && !on && self.drives[n].inserted {
+            if k != n && self.drives[k].inserted && !self.drives[k].protected
+                && eq(real_path(self.drives[k].path), real_path(self.drives[n].path)) != 0 {
+                return format!("df{} writes to the same file", k);
+            }
+            k += 1;
+        }
+        return self.drives[n].protect(on);
     }
 
     /// @brief CIA-B port B: motor 7, select DF3-DF0 6-3, side 2, direction 1, step 0.
@@ -370,9 +545,29 @@ impl Floppy {
         }
         let number: u32 = self.drives[n].cylinder * 2u32 + ((self.lines & 4u32) == 0u32 ? 1u32 : 0u32);
         if number != self.drives[n].track_number {
+            self.drives[n].store_track(true);
             self.drives[n].encode_track(number);
         }
         return self.drives[n].word_at(i64(self.position >> 1));
+    }
+
+    // Put a word at a place that just passed the head.
+    fn write_under_head(self: &mut Self, at: i64, word: u32) -> void {
+        let n: i64 = self.reading();
+        if n >= 0 && !self.drives[n].protected && self.drives[n].track_number != 0xFFFFu32 {
+            self.drives[n].write_word(at, word);
+        }
+    }
+
+    // The sectors are complete when a transfer to the disk ends.
+    fn end_write(self: &mut Self) -> void {
+        if self.dma && self.writing {
+            var n: i64 = 0;
+            while n < 4 {
+                self.drives[n].store_track(true);
+                n += 1;
+            }
+        }
     }
 
     // ---- controller ----
@@ -380,12 +575,14 @@ impl Floppy {
     /// @brief DSKLEN: writing it twice with bit 15 set starts DMA, clearing the bit stops it.
     pub fn set_length(self: &mut Self, value: u32, word_sync: bool) -> void {
         if (value & 0x8000u32) == 0u32 {
+            self.end_write();
             self.dma = false;
             self.length_armed = false;
             self.queued = 0u32;
         } else if !self.length_armed {
             self.length_armed = true;
         } else {
+            self.end_write();
             self.dma = (value & 0x3FFFu32) != 0u32;
             self.length = value & 0x3FFFu32;
             self.writing = (value & 0x4000u32) != 0u32;
@@ -419,6 +616,7 @@ impl Floppy {
     pub fn next_byte(self: &mut Self, sync: u32) -> bool {
         let word: u32 = self.word_under_head();
         let second: bool = (self.position & 1u32) != 0u32;
+        let place: u32 = self.position >> 1;
         self.data = second ? word & 255u32 : word >> 8;
         self.byte_ready = true;
         self.sync_match = second && word == sync;
@@ -430,7 +628,7 @@ impl Floppy {
         if second && self.dma {
             // The sync word that starts a transfer is not part of it.
             if self.synced && self.queued < 4u32 {
-                self.queue[i64(self.queued)] = u16(word);
+                self.queue[i64(self.queued)] = u16(self.writing ? place : word);
                 self.queued += 1u32;
             }
             self.synced = self.synced || self.sync_match;
@@ -451,7 +649,11 @@ impl Floppy {
         self.queue[1] = self.queue[2];
         self.queue[2] = self.queue[3];
         self.queued -= 1u32;
-        if !self.writing {
+        if self.writing {
+            unsafe {
+                self.write_under_head(i64(word), (u32(chip[at]) << 8) | u32(chip[at + 1]));
+            }
+        } else {
             unsafe {
                 chip[at] = u8(word >> 8);
                 chip[at + 1] = u8(word & 255u32);
@@ -462,6 +664,7 @@ impl Floppy {
         if self.length > 0u32 {
             return false;
         }
+        self.end_write();
         self.dma = false;
         self.queued = 0u32;
         self.update_active();

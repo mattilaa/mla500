@@ -1,0 +1,127 @@
+/// \file adf.mla
+/// \brief New disk images: empty, or formatted for AmigaDOS (OFS) like by the Format command.
+
+mod std::strbuf;
+mod amiga::sys;
+use std::strbuf::len;
+use std::strbuf::byte_at;
+use amiga::sys::*;
+
+extern fn time(into: ptr<i64>) -> i64;
+extern fn localtime_r(seconds: ptr<i64>, into: ptr<i64>) -> ptr<i64>;
+
+pub struct Adf {
+    var image: ptr<u8>;
+};
+
+impl Adf {
+    fn put(self: &mut Self, at: i64, value: u32) -> void {
+        unsafe {
+            self.image[at] = u8(value >> 24);
+            self.image[at + 1] = u8((value >> 16) & 255u32);
+            self.image[at + 2] = u8((value >> 8) & 255u32);
+            self.image[at + 3] = u8(value & 255u32);
+        }
+    }
+
+    fn long(self: &Self, at: i64) -> u32 {
+        unsafe {
+            return (u32(self.image[at]) << 24) | (u32(self.image[at + 1]) << 16)
+                | (u32(self.image[at + 2]) << 8) | u32(self.image[at + 3]);
+        }
+    }
+
+    // The longs of a block add up to 0.
+    fn close_block(self: &mut Self, block: i64, checksum: i64) -> void {
+        var sum: u32 = 0u32;
+        var k: i64 = 0;
+        while k < 128 {
+            sum = sum + self.long(block * 512 + k * 4);
+            k += 1;
+        }
+        self.put(block * 512 + checksum, 0u32 - sum);
+    }
+
+    // Days since 1978, minutes, and fiftieths of a second, in local time.
+    fn put_date(self: &mut Self, at: i64) -> void {
+        var now: fixedarray<i64, 1> = {};
+        var parts: fixedarray<i64, 8> = {};
+        unsafe {
+            time(&mut now[0]);
+            localtime_r(&mut now[0], &mut parts[0]);
+        }
+        // tm_gmtoff
+        let seconds: i64 = now[0] + parts[5];
+        self.put(at, u32(seconds / 86400 - 2922));
+        self.put(at + 4, u32(seconds % 86400 / 60));
+        self.put(at + 8, u32(seconds % 60 * 50));
+    }
+
+    fn format(self: &mut Self, name: str8) -> void {
+        // "DOS", 0: the original file system. Without boot code.
+        self.put(0, 0x444F5300u32);
+        let root: i64 = 880 * 512;
+        self.put(root, 2u32);
+        self.put(root + 12, 72u32);
+        // The map of free blocks is valid, and in block 881.
+        self.put(root + 312, 0xFFFFFFFFu32);
+        self.put(root + 316, 881u32);
+        unsafe {
+            self.image[root + 432] = u8(len(name));
+            var k: i64 = 0;
+            while k < len(name) {
+                self.image[root + 433 + k] = u8(byte_at(name, k));
+                k += 1;
+            }
+        }
+        self.put_date(root + 420);
+        self.put_date(root + 472);
+        self.put_date(root + 484);
+        self.put(root + 508, 1u32);
+        self.close_block(880, 20);
+        // One bit for each block from 2 to 1759, lowest first: 1 is free.
+        var block: i64 = 2;
+        while block < 1760 {
+            let at: i64 = 881 * 512 + 4 + (block - 2) / 32 * 4;
+            if block != 880 && block != 881 {
+                self.put(at, self.long(at) | (1u32 << u32((block - 2) % 32)));
+            }
+            block += 1;
+        }
+        self.close_block(881, 0);
+    }
+
+    /// @brief A problem with the name of a disk, or "".
+    pub fn name_problem(name: str8) -> str8 {
+        if len(name) == 0 || len(name) > 30 {
+            return "a disk name has 1 to 30 characters";
+        }
+        var k: i64 = 0;
+        while k < len(name) {
+            let c: i32 = byte_at(name, k);
+            // No colon or slash. Other letters differ between the Mac and the Amiga.
+            if c < 32 || c > 126 || c == 58 || c == 47 {
+                return "a disk name has only plain letters, digits, spaces and signs, without : and /";
+            }
+            k += 1;
+        }
+        return "";
+    }
+
+    /// @brief Make an 880 KB image file. Without a name it is empty, like a disk from the shop.
+    /// Returns an error message or "". Never overwrites a file.
+    pub fn create(path: str8, name: str8) -> str8 {
+        var disk: Adf {};
+        disk.image = alloc_bytes(901120);
+        if len(name) > 0 {
+            let problem: str8 = Adf::name_problem(name);
+            if len(problem) > 0 {
+                return problem;
+            }
+            disk.format(name);
+        }
+        let problem: str8 = create_file(path, disk.image, 901120);
+        free_bytes(disk.image);
+        return problem;
+    }
+}

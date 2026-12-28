@@ -14,6 +14,13 @@ extern fn free(buf: ptr<u8>) -> void;
 extern fn fopen(path: str8, mode: str8) -> ptr<void>;
 extern fn fread(buf: ptr<u8>, size: i64, count: i64, stream: ptr<void>) -> i64;
 extern fn fclose(stream: ptr<void>) -> i32;
+extern fn fwrite(buf: ptr<u8>, size: i64, count: i64, stream: ptr<void>) -> i64;
+extern fn memcpy(to: ptr<u8>, from: ptr<u8>, size: i64) -> ptr<u8>;
+extern fn access(path: str8, mode: i32) -> i32;
+extern fn realpath(path: str8, into: ptr<u8>) -> ptr<u8>;
+extern fn copyfile(from: str8, to: str8, state: ptr<u8>, flags: u32) -> i32;
+extern fn rename(from: str8, to: str8) -> i32;
+extern fn remove(path: str8) -> i32;
 extern fn nanosleep(time: ptr<i64>, left: ptr<i64>) -> i32;
 extern fn dlsym(handle: i64, name: str8) -> ptr<u8>;
 extern fn pthread_create(thread: ptr<u64>, attributes: ptr<u8>, start: ptr<u8>, argument: ptr<u8>) -> i32;
@@ -49,6 +56,85 @@ pub fn read_file(path: str8, into: ptr<u8>, limit: i64) -> i64 {
         fclose(stream);
         return count;
     }
+}
+
+pub fn copy_bytes(to: ptr<u8>, from: ptr<u8>, size: i64) -> void {
+    unsafe {
+        memcpy(to, from, size);
+    }
+}
+
+/// @brief True if the file exists and may be changed.
+pub fn can_write(path: str8) -> bool {
+    unsafe {
+        return access(path, 2) == 0;
+    }
+}
+
+/// @brief The path without links, or the same path if the file does not exist.
+pub fn real_path(path: str8) -> str8 {
+    unsafe {
+        let found: ptr<u8> = realpath(path, ptr_from_address<u8>(0u64));
+        if ptr_address(found) == 0u64 {
+            return path;
+        }
+        let text: str8 = text_from(found, 4096);
+        free(found);
+        return text;
+    }
+}
+
+// Write a whole file. "r+b" keeps the attributes of an existing one, "wxb" makes a new one.
+fn write_file(path: str8, mode: str8, from: ptr<u8>, size: i64) -> bool {
+    unsafe {
+        let stream: ptr<void> = fopen(path, mode);
+        if ptr_address(stream) == 0u64 {
+            return false;
+        }
+        let count: i64 = fwrite(from, 1, size, stream);
+        // Closing writes the rest, and fails if the disk is full.
+        return fclose(stream) == 0 && count == size;
+    }
+}
+
+/// @brief Make a file that does not exist yet. Returns an error message or "".
+pub fn create_file(path: str8, from: ptr<u8>, size: i64) -> str8 {
+    unsafe {
+        if access(path, 0) == 0 {
+            return "the file exists already";
+        }
+        if write_file(path, "wxb", from, size) {
+            return "";
+        }
+        remove(path);
+        return "cannot write the file";
+    }
+}
+
+pub fn remove_file(path: str8) -> void {
+    unsafe {
+        remove(path);
+    }
+}
+
+/// @brief Give a file other contents of the same size. They go into a copy first, which then takes
+/// the place of the file, so the file is never half written. Returns an error message or "".
+pub fn replace_file(path: str8, from: ptr<u8>, size: i64) -> str8 {
+    if !can_write(path) {
+        return "the file is gone or write protected";
+    }
+    let copy: str8 = format!("{}.saving", path);
+    unsafe {
+        // COPYFILE_ALL: with permissions and other attributes.
+        if copyfile(path, copy, ptr_from_address<u8>(0u64), 15u32) != 0 {
+            return "cannot write in the folder of the file";
+        }
+        if !write_file(copy, "r+b", from, size) || rename(copy, path) != 0 {
+            remove(copy);
+            return "cannot write the file";
+        }
+    }
+    return "";
 }
 
 /// @brief Monotonic time in nanoseconds (CLOCK_MONOTONIC is 6 on macOS).

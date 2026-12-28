@@ -4,6 +4,7 @@
 mod std::strbuf;
 mod std::env;
 mod amiga::sys;
+mod amiga::adf;
 mod control::socket;
 mod control::words;
 use std::strbuf::len;
@@ -11,6 +12,7 @@ use std::strbuf::byte_at;
 use std::strbuf::sub;
 use std::env::env_cwd;
 use amiga::sys::*;
+use amiga::adf::*;
 use control::socket::*;
 use control::words::*;
 
@@ -25,10 +27,13 @@ Commands a running mla500. Without a command it reads commands from standard inp
 line; put quotes around words that contain spaces.
 
 Disks (drives df0 to df3)
-  insert DRIVE FILE          put an ADF disk image in a drive
+  insert DRIVE FILE          put an ADF disk image in a drive, write protected
   eject DRIVE                take the disk out
   connect DRIVE              plug in an external drive, df1 to df3
   disconnect DRIVE           unplug an external drive
+  protect DRIVE on|off       off lets the Amiga write to the disk, which changes its file
+  create FILE [NAME]         make a new disk image: empty, or formatted for AmigaDOS with this
+                             name. Works without a running mla500
 
 Controller ports (port1 and port2)
   plug PORT mouse|joystick   plug in a device
@@ -146,6 +151,19 @@ impl Client {
                 return 1;
             }
             Client::pause(f64(seconds));
+            return 0;
+        }
+        if same_text(verb, "create") {
+            let path: str8 = word(request, 1);
+            if len(path) == 0 || len(word(request, 3)) > 0 {
+                eprintln!("error: use create FILE or create FILE NAME, with quotes around names with spaces");
+                return 1;
+            }
+            let problem: str8 = Adf::create(path, word(request, 2));
+            if len(problem) > 0 {
+                eprintln!("error: {}: {}", path, problem);
+                return 1;
+            }
             return 0;
         }
         if same_text(verb, "insert") {

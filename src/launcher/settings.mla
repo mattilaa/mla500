@@ -135,6 +135,10 @@ impl Settings {
         s.add("df1", "Disk in DF1", Kind::Disk, "", "", "Connects an external drive with this disk in it. Enter chooses a file, Delete takes the disk out.");
         s.add("df2", "Disk in DF2", Kind::Disk, "", "", "Connects an external drive with this disk in it. Enter chooses a file, Delete takes the disk out.");
         s.add("df3", "Disk in DF3", Kind::Disk, "", "", "Connects an external drive with this disk in it. Enter chooses a file, Delete takes the disk out.");
+        s.add("write-df0", "Write to DF0", Kind::Toggle, "off", "off", "Let the Amiga write to the disk in DF0, for example to save a game. This changes the ADF file. New disks: mla500cli create FILE");
+        s.add("write-df1", "Write to DF1", Kind::Toggle, "off", "off", "Let the Amiga write to the disk in DF1, for example to save a game. This changes the ADF file.");
+        s.add("write-df2", "Write to DF2", Kind::Toggle, "off", "off", "Let the Amiga write to the disk in DF2, for example to save a game. This changes the ADF file.");
+        s.add("write-df3", "Write to DF3", Kind::Toggle, "off", "off", "Let the Amiga write to the disk in DF3, for example to save a game. This changes the ADF file.");
         s.number("drives", "Connected drives", 1, 4, 1, "1", "1", "Number of connected floppy drives, also empty ones. Drives with a disk above are always connected.");
         s.sections.push("Picture");
         s.choice("filter", "Filter", Kind::Choice, "smooth\tcrt\tsharp\traw", "crt", "smooth", "smooth: rounded edges. crt: a tube TV, adjusted under Tube TV. sharp: exact pixels in the right shape. raw: plain pixels.");

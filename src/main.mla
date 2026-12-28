@@ -58,6 +58,10 @@ fn main(argc: i32, args: list<str8>) -> i32 {
     ap.option("df1", "", "Connect an external drive with this disk in it; also --df2 and --df3", "");
     ap.option("df2", "", "", "");
     ap.option("df3", "", "", "");
+    ap.flag("write-df0", "", "Let the Amiga write to the disk in DF0, which changes the ADF file; also --write-df1 to --write-df3");
+    ap.flag("write-df1", "", "");
+    ap.flag("write-df2", "", "");
+    ap.flag("write-df3", "", "");
     ap.option("drives", "", "Number of connected drives, 1-4", "1");
     ap.option("socket", "", "Where to listen for mla500cli, or none", "");
     ap.flag("headless", "", "Run without a window, controlled by mla500cli");
@@ -190,6 +194,12 @@ fn main(argc: i32, args: list<str8>) -> i32 {
             if len(problem) > 0 {
                 eprintln!("error: {}: {}", disk, problem);
                 return 1;
+            }
+        }
+        if r.flag(format!("write-df{}", n)) {
+            let problem: str8 = bus.custom.disk.protect(n, false);
+            if len(problem) > 0 {
+                eprintln!("warning: nothing can be written to df{}: {}", n, problem);
             }
         }
         n += 1;

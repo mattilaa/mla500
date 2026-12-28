@@ -53,7 +53,8 @@ impl Machine {
         while n < 4 {
             let path: str8 = self.cpu.bus.custom.disk.drives[n].path;
             text = format!("{}df{}: {}\n", text, n, !self.cpu.bus.custom.disk.drives[n].connected ? "not connected"
-                : self.cpu.bus.custom.disk.drives[n].inserted ? path : "empty");
+                : !self.cpu.bus.custom.disk.drives[n].inserted ? "empty"
+                : self.cpu.bus.custom.disk.drives[n].protected ? format!("{} (write protected)", path) : format!("{} (writable)", path));
             n += 1;
         }
         let devices: fixedarray<str8, 3> = ["nothing", "mouse", "joystick"];
@@ -76,6 +77,10 @@ impl Machine {
             if n == 0 {
                 return "error: df0 is built into the machine";
             }
+            let unsaved: str8 = self.cpu.bus.custom.disk.drives[n].save();
+            if len(unsaved) > 0 {
+                return format!("error: the disk could not be saved: {}", unsaved);
+            }
             self.cpu.bus.custom.disk.connect(n, false);
             return "ok";
         }
@@ -86,8 +91,20 @@ impl Machine {
             if !self.cpu.bus.custom.disk.drives[n].inserted {
                 return format!("error: df{} is empty", n);
             }
+            let unsaved: str8 = self.cpu.bus.custom.disk.drives[n].save();
+            if len(unsaved) > 0 {
+                return format!("error: the disk could not be saved: {}", unsaved);
+            }
             self.cpu.bus.custom.disk.drives[n].eject();
             return "ok";
+        }
+        if same_text(verb, "protect") {
+            let on: bool = same_text(word(request, 2), "on");
+            if !on && !same_text(word(request, 2), "off") {
+                return "error: use protect DRIVE on or protect DRIVE off";
+            }
+            let trouble: str8 = self.cpu.bus.custom.disk.protect(n, on);
+            return len(trouble) > 0 ? format!("error: df{}: {}", n, trouble) : "ok";
         }
         let path: str8 = word(request, 2);
         if len(path) == 0 {
@@ -245,7 +262,7 @@ impl Machine {
             return self.status(&screen);
         }
         if same_text(verb, "insert") || same_text(verb, "eject") || same_text(verb, "connect")
-            || same_text(verb, "disconnect") {
+            || same_text(verb, "disconnect") || same_text(verb, "protect") {
             return self.disk_command(verb, request);
         }
         if same_text(verb, "plug") || same_text(verb, "unplug") {
