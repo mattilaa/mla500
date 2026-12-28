@@ -232,16 +232,94 @@ describe the process for people, are in `.agents/skills/`:
 
 The last four belong to [Releases](#releases).
 
-Wishes and bugs are [issues](https://github.com/mattilaa/mla500/issues). A pull request with the line
-`Closes #N` resolves issue N when it is merged, and the next release notes mention it. An issue that is
-declined is closed as "not planned" and stays out of them. `scripts/resolved_issues.sh` lists what the
-next release resolves. The agent in `.claude/agents/mla500-issues.md` does this work on request.
+Wishes and bugs are GitHub issues: see [Issues](#issues).
 
 ## Licences
 
 mla500 is under the [MIT License](LICENSE). The programs contain parts of mlang (MIT), and the
 installer includes SDL (zlib) with some code of others under similar terms: see
 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+
+## Issues
+
+[Issues](https://github.com/mattilaa/mla500/issues) hold what should be added or fixed. How an issue
+ends decides whether the release notes mention it:
+
+| Outcome | How | Release notes |
+| --- | --- | --- |
+| resolved | a pull request with the line `Closes #N` is merged | listed, with `(#N)` |
+| declined | closed as "not planned" | left out |
+
+The commands need [`gh`](https://cli.github.com), signed in with `gh auth login`. The example is
+issue 17; use the number of yours.
+
+**1. Look for an existing one**, also among the closed ones:
+
+```sh
+gh issue list --state all --search "write disk"
+```
+
+**2. Describe it** in a file, for example `/tmp/issue.md`. Leave out what does not apply:
+
+```md
+## Now
+What happens today. For a bug: the steps, what you expected, the options you used and the
+output of `mla500 --version`.
+
+## Wanted
+What should be possible, with the options or commands.
+
+## Done when
+- [ ] A result that can be checked
+- [ ] Tests and the README cover it
+
+## To decide
+- An open question, and what you recommend
+```
+
+Never attach Kickstart ROMs or disk images of games.
+
+**3. Create it**, with the label `enhancement`, `bug` or `documentation`. This prints its address,
+which ends with the number:
+
+```sh
+gh issue create --title "Write to ADF disks" --label enhancement --body-file /tmp/issue.md
+```
+
+On GitHub, the same is **Issues**, **New issue**.
+
+**4. Resolve it** on a branch of its own. The line `Closes #17` in the pull request links the two:
+
+```sh
+git switch main && git pull
+git switch -c issue-17-write-disks
+# make the changes, test and commit them
+git push -u origin issue-17-write-disks
+gh pr create --title "Write to ADF disks" --body "- Save disk writes to the ADF file
+
+Closes #17"
+gh pr checks --watch                             # wait until it passes
+gh pr merge --merge
+```
+
+Merging closes the issue. Do not close it by hand as completed: the release notes would miss it. Write
+`Part of #17` instead if the pull request does not finish it.
+
+**Or decline it**, with the reason:
+
+```sh
+gh issue close 17 --reason "not planned" --comment "Why not"
+```
+
+**5. See what the next release resolves:**
+
+```sh
+git switch main && git pull
+scripts/resolved_issues.sh
+```
+
+The issue agent in `.claude/agents/` does all this too. Ask it to "create an issue for ...", "work on
+issue 17" or "decline issue 17". It asks you before every push, pull request and merge.
 
 ## Releases
 
