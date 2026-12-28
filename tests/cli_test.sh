@@ -4,6 +4,8 @@
 set -u
 dir=$(mktemp -d /tmp/mla500-test.XXXXXX)
 socket=$dir/socket
+# Not the list of CPU speeds of whoever runs this.
+export MLA500_SETTINGS=$dir
 "$1/mla500" --demo --headless --no-sound --socket "$socket" > "$dir/log" 2>&1 &
 server=$!
 trap 'kill $server 2>/dev/null; rm -rf "$dir"' EXIT
@@ -97,7 +99,34 @@ works channel 3 0
 works cpu-speed 4
 expect "cpu speed: 4" status
 expect "1 to 8" cpu-speed 9
+expect "with or without remember" cpu-speed 4 always
+expect "df0 is empty" cpu-speed 4 remember
+works cpu-speed auto
+expect "cpu speed: 1 (auto)" status
+# The first disk is the game; the next ones belong to it, until a reset.
+works insert df0 "$dir/a disk.adf"
+works cpu-speed 3 remember
+expect "cpu speed: 3 (auto: a disk.adf)" status
+printf x | dd of="$dir/new.adf" bs=1 seek=5000 conv=notrunc 2>/dev/null
+works insert df0 "$dir/new.adf"
+expect "cpu speed: 3 (auto: a disk.adf)" status
+works reset
+expect "cpu speed: 1 (auto)" status
+expect "not in your list" cpu-speed forget
+works insert df0 "$dir/a disk.adf"
+works cpu-speed auto
+expect "cpu speed: 3" status
+works cpu-speed forget
+works reset
+expect "cpu speed: 1 (auto)" status
+works eject df0
+works reset
+works cpu-speed 2
+works insert df0 "$dir/a disk.adf"
+works reset
+expect "cpu speed: 2" status
 works cpu-speed 1
+works eject df0
 expect "arrows: keys" status
 works arrows on
 expect "arrows: joystick" status

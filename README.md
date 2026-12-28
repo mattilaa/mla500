@@ -191,7 +191,22 @@ full volume. `mla500cli audio-copy NAME` and `audio-copy off` work while the mac
 Some games draw more than an A500 can finish in time, and then stutter as on the real machine.
 `--cpu-speed 4` makes the processor and the blitter four times faster (1 to 8), as an accelerator
 board would. The game itself keeps its speed if it counts frames, but older games may run too fast
-or fail, so the default is 1. `mla500cli cpu-speed 4` changes it while the machine runs.
+or fail. `mla500cli cpu-speed 4` changes it while the machine runs.
+
+The default is `--cpu-speed auto`: `mla500` recognises the disk in DF0 when the machine starts or is
+reset, and uses the speed that is known for its game, or else 1. So far it knows only Amiga Boulder Dash
+(1993). Add others to your own list:
+
+```sh
+build/mla500cli cpu-speed 4 remember    # for the game in DF0, from now on
+build/mla500cli cpu-speed forget        # take it out of the list again
+build/mla500cli cpu-speed auto          # back to the known speed after trying others
+```
+
+A game is recognised by its largest program, so saving to its disk does not matter. Other versions of a
+game may need an entry of their own. The list is
+`~/Library/Application Support/mla500/cpu-speeds`, or in the folder that the environment variable
+`MLA500_SETTINGS` names. `mla500cli status` shows the speed and the game it was chosen for.
 `--stats` prints the measured rates.
 
 ### Filters
