@@ -20,6 +20,8 @@ extern fn access(path: str8, mode: i32) -> i32;
 extern fn realpath(path: str8, into: ptr<u8>) -> ptr<u8>;
 extern fn copyfile(from: str8, to: str8, state: ptr<u8>, flags: u32) -> i32;
 extern fn rename(from: str8, to: str8) -> i32;
+extern fn mkdir(path: str8, mode: u32) -> i32;
+extern fn fputs(text: str8, stream: ptr<void>) -> i32;
 extern fn remove(path: str8) -> i32;
 extern fn nanosleep(time: ptr<i64>, left: ptr<i64>) -> i32;
 extern fn dlsym(handle: i64, name: str8) -> ptr<u8>;
@@ -109,6 +111,30 @@ pub fn create_file(path: str8, from: ptr<u8>, size: i64) -> str8 {
         remove(path);
         return "cannot write the file";
     }
+}
+
+/// @brief Make a folder, unless it is there already.
+pub fn make_folder(path: str8) -> void {
+    unsafe {
+        mkdir(path, 0x1EDu32);
+    }
+}
+
+/// @brief Write a text file in one step: it has the old or the new contents, never a part.
+pub fn save_text(path: str8, text: str8) -> bool {
+    let copy: str8 = format!("{}.saving", path);
+    unsafe {
+        let stream: ptr<void> = fopen(copy, "wb");
+        if ptr_address(stream) == 0u64 {
+            return false;
+        }
+        let written: bool = fputs(text, stream) >= 0;
+        if fclose(stream) != 0 || !written || rename(copy, path) != 0 {
+            remove(copy);
+            return false;
+        }
+    }
+    return true;
 }
 
 pub fn remove_file(path: str8) -> void {

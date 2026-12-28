@@ -1,0 +1,156 @@
+/// \file games_tests.mla
+/// \brief Recognising a game on disks made here, and the lists of CPU speeds.
+
+mod std::testing;
+mod std::strbuf;
+mod amiga::sys;
+mod amiga::adf;
+mod control::words;
+mod games;
+use std::testing::*;
+use std::strbuf::len;
+use std::strbuf::byte_at;
+use amiga::sys::*;
+use amiga::adf::*;
+use control::words::*;
+use games::*;
+
+extern fn setenv(name: str8, value: str8, replace: i32) -> i32;
+
+struct Disk {
+    var image: ptr<u8>;
+    var next: i64;
+};
+
+impl Disk {
+    fn put(self: &mut Self, block: i64, index: i64, value: i64) -> void {
+        var k: i64 = 0;
+        while k < 4 {
+            unsafe {
+                self.image[block * 512 + index * 4 + k] = u8((value >> (24 - k * 8)) & 255);
+            }
+            k += 1;
+        }
+    }
+
+    // A formatted disk that starts AmigaDOS.
+    fn make() -> Disk {
+        remove_file("game.adf");
+        Adf::create("game.adf", "Game");
+        var d: Disk {};
+        d.image = alloc_bytes(901121);
+        d.next = 900;
+        read_file("game.adf", d.image, 901121);
+        let name: str8 = "dos.library";
+        var k: i64 = 0;
+        while k < 11 {
+            unsafe {
+                d.image[40 + k] = u8(byte_at(name, k));
+            }
+            k += 1;
+        }
+        return d;
+    }
+
+    // A file of `blocks` blocks in place `slot` of a directory. Programs begin with 3F3.
+    fn file(self: &mut Self, directory: i64, slot: i64, blocks: i64, program: bool, seed: i64) -> void {
+        var header: i64 = self.next;
+        self.next += 1;
+        self.put(directory, 6 + slot, header);
+        self.put(header, 0, 2);
+        self.put(header, 81, blocks * 488);
+        self.put(header, 127, -3);
+        var n: i64 = 0;
+        while n < blocks {
+            if n > 0 && n % 72 == 0 {
+                self.put(header, 126, self.next);
+                header = self.next;
+                self.next += 1;
+            }
+            self.put(header, 77 - n % 72, self.next);
+            self.put(self.next, 6, n == 0 && program ? 0x3F3 : seed);
+            self.put(self.next, 60, seed * 1000 + n);
+            self.next += 1;
+            n += 1;
+        }
+    }
+}
+
+#[test]
+fn test_program_decides() -> void {
+    var d: Disk = Disk::make();
+    d.file(880, 10, 100, true, 1);
+    let game: str8 = DiskReader::fingerprint(d.image);
+    expect_eq_i64(16, len(game));
+    // A saved game, a small tool, and another name and date for the disk.
+    d.file(880, 11, 300, false, 2);
+    d.file(880, 12, 5, true, 3);
+    d.put(880, 105, 12345);
+    d.put(880, 108, 0x02414200);
+    expect_true(same_text(game, DiskReader::fingerprint(d.image)));
+    // The same program somewhere else on another disk.
+    var other: Disk = Disk::make();
+    other.file(880, 3, 8, false, 9);
+    other.put(880, 20, 1200);
+    other.put(1200, 127, 2);
+    other.file(1200, 40, 100, true, 1);
+    expect_true(same_text(game, DiskReader::fingerprint(other.image)));
+    // The last block counts too, after the list of blocks went on in a second one.
+    other.put(other.next - 1, 60, 5);
+    expect_false(same_text(game, DiskReader::fingerprint(other.image)));
+    // With a loader of its own, the first tracks decide.
+    unsafe {
+        d.image[40] = 0u8;
+    }
+    let loader: str8 = DiskReader::fingerprint(d.image);
+    expect_false(same_text(game, loader));
+    d.file(880, 30, 200, true, 7);
+    expect_true(same_text(loader, DiskReader::fingerprint(d.image)));
+}
+
+#[test]
+fn test_damaged_disks() -> void {
+    // Directories and files that point to themselves or outside the disk.
+    var d: Disk = Disk::make();
+    d.put(880, 6, 880);
+    d.put(880, 7, 900);
+    d.put(900, 127, 2);
+    d.put(900, 6, 900);
+    d.put(900, 124, 900);
+    d.put(880, 8, 0x7FFFFFFF);
+    d.put(880, 9, -1);
+    d.file(880, 10, 100, true, 1);
+    d.put(901, 126, 901);
+    d.put(901, 81, 900000);
+    d.put(901, 20, 5000);
+    expect_eq_i64(16, len(DiskReader::fingerprint(d.image)));
+}
+
+#[test]
+fn test_known_hash() -> void {
+    // FNV-1a of 56320 zeros, from another implementation.
+    expect_true(same_text("3d961973337d5325", DiskReader::fingerprint(alloc_bytes(901120))));
+}
+
+#[test]
+fn test_lists() -> void {
+    unsafe {
+        setenv("MLA500_SETTINGS", "settings", 1);
+    }
+    remove_file("settings/cpu-speeds");
+    let boulder: str8 = Games::find("d24ec1165b4f6f97");
+    expect_eq_i64(4, Games::speed_of(boulder));
+    expect_true(same_text("Boulder Dash (1993)", Games::name_of(boulder)));
+    expect_true(len(Games::find("0000000000000001")) == 0);
+    expect_true(len(Games::remember("0000000000000001", 0, "")) > 0);
+    // The user's list wins.
+    expect_true(len(Games::remember("d24ec1165b4f6f97", 2, "/a b/dash.adf")) == 0);
+    expect_true(len(Games::remember("0000000000000001", 3, "one.adf")) == 0);
+    expect_true(len(Games::remember("0000000000000001", 5, "one.adf")) == 0);
+    expect_eq_i64(2, Games::speed_of(Games::find("d24ec1165b4f6f97")));
+    expect_true(same_text("dash.adf", Games::name_of(Games::find("d24ec1165b4f6f97"))));
+    expect_eq_i64(5, Games::speed_of(Games::find("0000000000000001")));
+    expect_true(len(Games::remember("d24ec1165b4f6f97", 0, "")) == 0);
+    expect_eq_i64(4, Games::speed_of(Games::find("d24ec1165b4f6f97")));
+    expect_eq_i64(5, Games::speed_of(Games::find("0000000000000001")));
+}

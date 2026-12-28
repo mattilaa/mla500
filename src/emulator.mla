@@ -176,6 +176,7 @@ impl Machine {
         screen.poll(&mut self.cpu.bus.custom.input);
         if screen.reset_wanted {
             screen.reset_wanted = false;
+            self.choose_speed();
             self.cpu.reset();
         }
         self.worker.release();
@@ -183,6 +184,7 @@ impl Machine {
             self.save_disks(true);
             self.worker.hold();
             let trouble: str8 = self.cpu.bus.custom.disk.drives[0].insert(screen.dropped);
+            self.disk_arrived();
             self.worker.release();
             if len(trouble) > 0 {
                 eprintln!("error: {}: {}", screen.dropped, trouble);

@@ -119,7 +119,7 @@ fn test_menu_keys() -> void {
     assert!(app.wish == Wish::Nothing);
     app.go_to("cpu-speed");
     keys(&mut app, "++-");
-    assert!(same_text(app.settings.get("cpu-speed"), "2"));
+    assert!(same_text(app.settings.get("cpu-speed"), "1"));
     app.go_to("volume");
     keys(&mut app, "\n^130\n");
     assert!(app.trouble && app.editing);

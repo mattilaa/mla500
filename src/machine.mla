@@ -10,6 +10,8 @@ mod m68k::decode;
 mod control::socket;
 mod audio::sound;
 mod video::pacing;
+mod games;
+mod std::strbuf;
 use amiga::sys::*;
 use amiga::bus::*;
 use amiga::custom::*;
@@ -19,6 +21,8 @@ use m68k::decode::*;
 use control::socket::*;
 use audio::sound::*;
 use video::pacing::*;
+use games::*;
+use std::strbuf::len;
 
 pub struct Machine {
     var cpu: Cpu;
@@ -37,6 +41,11 @@ pub struct Machine {
     var worker: Worker;
     var pacer: Pacer;
     var stopping: bool;
+    // Choose the CPU speed for the game in DF0. Which one was found ("" if none), and whether a disk
+    // was there to look at since the last reset.
+    var auto_speed: bool;
+    var game: str8;
+    var disk_seen: bool;
     // Copy of a disk image, to write it to its file without holding the lock.
     var spare: ptr<u8>;
     // Drives whose lost writes were reported.
@@ -117,6 +126,28 @@ impl Machine {
             Worker::sleep_until(next);
         }
         return 0;
+    }
+
+    /// @brief Use the speed that is known for the disk in DF0, if speeds are chosen automatically.
+    pub fn choose_speed(self: &mut Self) -> void {
+        self.disk_seen = self.cpu.bus.custom.disk.drives[0].inserted;
+        self.game = "";
+        if !self.auto_speed {
+            return;
+        }
+        let line: str8 = self.disk_seen
+            ? Games::find(DiskReader::fingerprint(self.cpu.bus.custom.disk.drives[0].image)) : "";
+        if len(line) > 0 {
+            self.game = Games::name_of(line);
+        }
+        self.cpu.bus.set_speed(len(line) > 0 ? Games::speed_of(line) : 1);
+    }
+
+    /// @brief A disk went into DF0. The first one is the game; later ones belong to it.
+    pub fn disk_arrived(self: &mut Self) -> void {
+        if !self.disk_seen {
+            self.choose_speed();
+        }
     }
 
     pub fn halted(self: &Self) -> i32 {
