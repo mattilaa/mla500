@@ -38,8 +38,8 @@ set_tests_properties(cli_version PROPERTIES LABELS unit PASS_REGULAR_EXPRESSION 
 add_test(NAME release_scripts COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/release_test.sh" "${PROJECT_SOURCE_DIR}/scripts")
 set_tests_properties(release_scripts PROPERTIES LABELS unit)
 # Stops when an update of SDL or mlang changes a licence.
-add_test(NAME licenses COMMAND "${PROJECT_SOURCE_DIR}/packaging/macos/licenses.sh" "${PROJECT_SOURCE_DIR}")
-set_tests_properties(licenses PROPERTIES LABELS unit PASS_REGULAR_EXPRESSION "Sean Barrett.*SOFTWARE\\.")
+add_test(NAME licenses COMMAND "${PROJECT_SOURCE_DIR}/scripts/update_licenses.sh" --check)
+set_tests_properties(licenses PROPERTIES LABELS unit)
 
 mla500_program(cpu_bench "${CMAKE_CURRENT_SOURCE_DIR}/cpu_bench.mla")
 

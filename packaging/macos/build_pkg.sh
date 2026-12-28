@@ -33,7 +33,9 @@ done
 sdl=$stage/lib/mla500/libSDL3.0.dylib
 install -m 755 "$build/subprojects/sdl-install/lib/libSDL3.0.dylib" "$sdl"
 install -m 644 "$root/README.md" "$root/LICENSE" "$root/THIRD_PARTY_NOTICES.md" "$stage/share/doc/mla500/"
-"$here/licenses.sh" "$root" > "$stage/share/doc/mla500/THIRD_PARTY_LICENSES.txt"
+"$root/scripts/update_licenses.sh" --check > /dev/null
+install -d "$stage/share/doc/mla500/licenses"
+install -m 644 "$root"/licenses/*.txt "$stage/share/doc/mla500/licenses/"
 
 # The build looks for SDL in the build folder.
 rpaths() { otool -l "$1" | awk '/LC_RPATH/ { found = 1 } found && $1 == "path" { print $2; found = 0 }'; }
@@ -69,9 +71,14 @@ fill() { sed -e "s|@VERSION@|$version|g" -e "s|@MACOS@|$macos|g" "$here/$1"; }
 fill distribution.xml.in > "$work/distribution.xml"
 fill welcome.html > "$work/resources/welcome.html"
 fill conclusion.html > "$work/resources/conclusion.html"
-cat "$root/LICENSE" > "$work/resources/LICENSE.txt"
-printf '\n\n' >> "$work/resources/LICENSE.txt"
-cat "$stage/share/doc/mla500/THIRD_PARTY_LICENSES.txt" >> "$work/resources/LICENSE.txt"
+{
+    cat "$root/LICENSE"
+    printf '\n\nmla500 contains parts of these projects, under their own licences.\n'
+    for text in "$root"/licenses/*.txt; do
+        printf '\n\n======== %s ========\n\n' "$(basename "$text" .txt)"
+        cat "$text"
+    done
+} > "$work/resources/LICENSE.txt"
 
 package=$out/mla500-$version-macos-arm64.pkg
 sign=()
@@ -90,8 +97,9 @@ expected="./bin/mla500
 ./lib/mla500/libSDL3.0.dylib
 ./share/doc/mla500/LICENSE
 ./share/doc/mla500/README.md
-./share/doc/mla500/THIRD_PARTY_LICENSES.txt
-./share/doc/mla500/THIRD_PARTY_NOTICES.md"
+./share/doc/mla500/THIRD_PARTY_NOTICES.md
+$(cd "$root" && find licenses -name '*.txt' | sed 's|^|./share/doc/mla500/|' | sort)"
+expected=$(sort <<< "$expected")
 [ "$files" = "$expected" ] || die "unexpected files in the package: $files"
 [ "$(rpaths "$payload/bin/mla500")" = "@executable_path/../lib/mla500" ] || die "wrong library path"
 [ "$("$payload/bin/mla500" --version)" = "mla500 $version" ] || die "the packaged mla500 does not start"
