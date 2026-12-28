@@ -79,13 +79,15 @@ fn sound_outputs() -> str8 {
 struct Game {
     var child: Child;
     var log: str8;
+    // The game has a window, which covers this terminal.
+    var windowed: bool;
 };
 
 impl Game {
     fn new() -> Game {
         let folder: str8 = env_var("TMPDIR");
         unsafe {
-            return Game { child: Child { handle: 0 },
+            return Game { child: Child { handle: 0 }, windowed: false,
                 log: format!("{}/mla500-launcher-{}.log", len(folder) > 0 ? folder : "/tmp", getpid()) };
         }
     }
@@ -104,6 +106,8 @@ impl Game {
             return;
         }
         self.child = begun.unwrap();
+        self.windowed = len(app.settings.get("headless")) == 3 && len(app.settings.get("screenshot")) == 0
+            && len(app.settings.get("trace")) == 1;
         app.running = true;
         app.say("started. mla500cli controls it, x stops it");
     }
@@ -116,6 +120,21 @@ impl Game {
         let lines: str8 = trim(text.unwrap());
         let mark: i64 = rfind(lines, "\n");
         return mark < 0 ? lines : sub(lines, mark + 1, len(lines) - mark - 1);
+    }
+
+    // Bring the terminal of this menu to the front again. macOS puts the identifier of the program
+    // that opened the terminal window into the environment.
+    fn come_back() -> void {
+        let terminal: str8 = env_var("__CFBundleIdentifier");
+        if len(terminal) == 0 {
+            return;
+        }
+        let begun: result<Child, str8> = spawn_inherit("/bin/sh",
+            ["-c", "open -b \"$0\" > /dev/null 2>&1 < /dev/null &", terminal]);
+        if begun.is_ok() {
+            let child: Child = begun.unwrap();
+            child.wait();
+        }
     }
 
     // Returns true if the game ended.
@@ -131,13 +150,16 @@ impl Game {
             }
             let line: str8 = self.last_line();
             if state.status.success() == 1 || state.status.signaled() == 1 {
-                app.say("the game ended");
+                app.say("");
             } else {
                 app.complain(len(line) > 0 ? line : "mla500 failed");
             }
         }
         self.child.close();
         app.running = false;
+        if self.windowed {
+            Game::come_back();
+        }
         return true;
     }
 
@@ -216,12 +238,42 @@ fn run(app: &mut App) -> i32 {
     return 0;
 }
 
+// Let mla500 write a preset from its own options, so that both programs make the same one.
+fn make_preset(args: list<str8>) -> i32 {
+    var words: list<str8> = [];
+    var n: i64 = 1;
+    while n < args.len() {
+        words.push(args[n]);
+        n += 1;
+    }
+    let begun: result<Child, str8> = spawn_inherit(emulator_path(), words);
+    if begun.is_err() {
+        eprintln!("error: cannot start mla500: {}", begun.unwrap_err());
+        return 1;
+    }
+    var child: Child = begun.unwrap();
+    let ended: result<ExitStatus, str8> = child.wait();
+    if ended.is_err() {
+        return 1;
+    }
+    let status: ExitStatus = ended.unwrap();
+    return status.code();
+}
+
 fn main(argc: i32, args: list<str8>) -> i32 {
     var ap: ArgParser = ArgParser::new("mla500launcher", "Choose the options of mla500 in a menu, and start it.");
     ap.option("preset", "p", "Open this preset (.mla500)", "");
     ap.option("rom", "", "Kickstart ROM image to begin with", "");
     ap.option("df0", "", "Disk to begin with", "");
     ap.flag("print", "", "Print the mla500 command of the preset instead of opening the menu");
+    ap.option("make-preset", "", "Write a preset instead of opening the menu. Takes all options of mla500, such as --cpu-speed", "");
+    var k: i64 = 1;
+    while k < i64(argc) {
+        if starts_with(args[k], "--make-preset") == 1 {
+            return make_preset(args);
+        }
+        k += 1;
+    }
     let r: ParseResult = ap.parse(argc, args);
     if r.help_requested() {
         ap.print_help();

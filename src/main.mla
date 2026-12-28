@@ -3,6 +3,7 @@
 
 mod std::argparser;
 mod std::strbuf;
+mod std::env;
 mod amiga::sys;
 mod amiga::bus;
 mod amiga::custom;
@@ -18,9 +19,14 @@ mod demo;
 mod machine;
 mod emulator;
 mod version;
+mod launcher::settings;
 use std::argparser::ArgParser;
 use std::argparser::ParseResult;
 use std::strbuf::len;
+use std::strbuf::byte_at;
+use std::strbuf::sub;
+use std::strbuf::starts_with;
+use std::env::env_cwd;
 use amiga::sys::*;
 use amiga::bus::*;
 use amiga::custom::*;
@@ -35,6 +41,7 @@ use demo::*;
 use machine::*;
 use emulator::*;
 use version::release_version;
+use launcher::settings::*;
 
 struct Options {
     var look: Look;
@@ -48,6 +55,64 @@ impl Options {
             self.problem = format!("--{} must be a whole number from {}", name, range);
         }
     }
+}
+
+// Presets are used from other folders.
+fn whole(path: str8) -> str8 {
+    return len(path) == 0 || byte_at(path, 0) == 47 ? path : format!("{}/{}", env_cwd(), path);
+}
+
+/// @brief Write all options to a preset, given or not. Returns the exit code.
+fn make_preset(r: ParseResult, name: str8) -> i32 {
+    let long: bool = len(name) > 7 && same_text(sub(name, len(name) - 7, 7), ".mla500");
+    let path: str8 = long ? name : format!("{}.mla500", name);
+    // Never write over a file that is something else, such as a disk.
+    let start: ptr<u8> = alloc_bytes(16);
+    let size: i64 = read_file(path, start, 15);
+    if size >= 0 && !same_text(text_from(start, 15), "# mla500 preset") {
+        eprintln!("error: {}: the file exists and is not a preset", path);
+        return 1;
+    }
+    if !r.flag("no-sound") {
+        var sound: Sound {};
+        sound.power_on();
+        var unknown: str8 = sound.choose(r.get("audio-device"));
+        unknown = len(unknown) > 0 ? unknown : sound.choose_copy(r.get("audio-copy"));
+        if len(unknown) > 0 {
+            eprintln!("error: {}", unknown);
+            return 2;
+        }
+    }
+    var s: Settings = Settings::new("");
+    var n: i64 = 0;
+    while n < s.all.len() {
+        let option: str8 = s.all[n].name;
+        let kind: Kind = s.all[n].kind;
+        var value: str8 = "";
+        if kind == Kind::Toggle {
+            value = r.flag(option) ? "on" : "off";
+        } else {
+            value = r.get(option);
+            if kind == Kind::Rom || kind == Kind::Disk || same_text(option, "screenshot")
+                || (same_text(option, "socket") && !same_text(value, "none")) {
+                value = whole(value);
+            }
+            if same_text(option, "drive-sound") {
+                value = format!("{}", level(value, 50));
+            }
+        }
+        if !s.set(n, value) {
+            eprintln!("error: --{} cannot be {} in a preset", option, value);
+            return 2;
+        }
+        n += 1;
+    }
+    if !save_text(path, s.to_text()) {
+        eprintln!("error: cannot write {}", path);
+        return 1;
+    }
+    println!("{} {}", size >= 0 ? "replaced" : "wrote", path);
+    return 0;
 }
 
 fn main(argc: i32, args: list<str8>) -> i32 {
@@ -95,6 +160,7 @@ fn main(argc: i32, args: list<str8>) -> i32 {
     ap.option("height", "", "Height of the screenshot in pixels, 288-4320", "1152");
     ap.flag("stats", "", "Print the frame rate every second");
     ap.option("trace", "", "Print this many instructions instead of opening a window", "0");
+    ap.option("make-preset", "", "Write these options to a preset for mla500launcher (.mla500) instead of starting", "");
     ap.flag("version", "", "Print the version");
     let r: ParseResult = ap.parse(argc, args);
     if r.help_requested() {
@@ -204,6 +270,9 @@ fn main(argc: i32, args: list<str8>) -> i32 {
             }
         }
         n += 1;
+    }
+    if len(r.get("make-preset")) > 0 {
+        return make_preset(r, r.get("make-preset"));
     }
     var m: Machine {};
     m.cpu = Cpu::new(bus);
