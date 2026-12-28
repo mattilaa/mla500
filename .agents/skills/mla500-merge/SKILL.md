@@ -22,6 +22,7 @@ Merge only the branch the maintainer named, or the current branch if they said s
    gh pr checks NUMBER --watch --fail-fast
    ```
 
+   If only documents changed, the run skips building and testing by itself and succeeds. That is fine.
    If CI fails, fix the cause on the branch and wait for the new run. Never merge with failing,
    missing or skipped checks. If there are conflicts, merge `origin/main` into the branch, run
    the full `ctest` suite and push.

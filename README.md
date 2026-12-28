@@ -12,7 +12,7 @@ For macOS on Apple Silicon. Implemented so far:
 - blitter: copies, logic, shifts, fills and lines, sharing the bus with the CPU
 - sprites with attached pairs, priorities and collisions
 - mouse, keyboard, and a joystick from a game controller or the arrow keys
-- floppy drives DF0 to DF3, reading 880 KB ADF images (write protected)
+- floppy drives DF0 to DF3, reading and writing 880 KB ADF images
 - `mla500cli`, which changes disks, plugs in joysticks and so on while the machine runs
 - Paula's four sound channels, with DMA, modulation and the LED filter, played through the Core
   Audio HAL about 10 to 15 ms after they are made
@@ -55,6 +55,27 @@ build/mla500cli insert df0 adfs/disk2.adf
 
 `--df1` to `--df3` connect external drives with a disk, and `--drives 2` connects an empty one. An
 ADF file dropped on the window goes into DF0.
+
+### Saving to disks
+
+Every disk is write protected at first, so that a game cannot change your images by accident. Open the
+protection of a drive to save games or copy files:
+
+```sh
+build/mla500cli create adfs/saves.adf Saves    # a new disk, formatted for AmigaDOS
+build/mla500cli insert df1 adfs/saves.adf
+build/mla500cli protect df1 off                # the Amiga may write; on protects it again
+```
+
+`create` without a name makes an empty disk, for games that format their own. It never overwrites a
+file. `--write-df0` to `--write-df3` allow writing from the start, for the disk given with `--df0` to
+`--df3`; the launcher has the same settings. A disk that is inserted later is protected again.
+
+Changes are in the ADF file about a second after the drive stops writing, and at the latest when the
+disk is taken out or `mla500` quits. The new contents replace the file in one step, so it is never half
+written. If the file cannot be saved, `mla500` says so and keeps trying. An ADF file holds only disks in
+AmigaDOS format: `mla500` warns if a game writes something else, which is lost. A file without write
+permission stays protected.
 
 ### Launcher
 
@@ -325,8 +346,9 @@ issue 17" or "decline issue 17". It asks you before every push, pull request and
 
 ### How it works
 
-`version.txt` always holds the version of the **next** release. `src/version.mla` holds the same, for
-`mla500 --version`. A release goes through four steps:
+`version.txt` always holds the version of the **next** release. `src/version.mla` holds the same, and
+`mla500 --version` prints it: it is built into the program, and a test compares the two. A release
+goes through four steps:
 
 | Step | What happens | Result |
 | --- | --- | --- |
@@ -368,6 +390,9 @@ gh pr create --fill
 gh pr checks --watch                             # wait until it passes
 gh pr merge --merge
 ```
+
+This check takes seconds: changes of only `.md` and `.txt` files are not built and tested, except
+`version.txt`, `CMakeLists.txt` and the list of CPU tests. Prepare Release always tests everything.
 
 **2. Prepare.** This publishes nothing and can be repeated:
 

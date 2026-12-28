@@ -57,6 +57,7 @@ impl Machine {
             self.cpu.step();
             n += 1;
         }
+        self.save_all();
         return self.halted();
     }
 
@@ -80,7 +81,61 @@ impl Machine {
             return 1;
         }
         screen.close();
+        self.save_all();
         return self.halted();
+    }
+
+    // Save changed disks when no second thread runs.
+    fn save_all(self: &mut Self) -> void {
+        var n: i64 = 0;
+        while n < 4 {
+            let problem: str8 = self.cpu.bus.custom.disk.drives[n].save();
+            if len(problem) > 0 {
+                eprintln!("error: changes to the disk in df{} are lost: {}: {}", n, self.cpu.bus.custom.disk.drives[n].path, problem);
+            }
+            n += 1;
+        }
+    }
+
+    // Write changed disks to their files: when it is time, or all of them now. Files are slow, so
+    // that happens with a copy and without the lock.
+    fn save_disks(self: &mut Self, all: bool) -> void {
+        var n: i64 = 0;
+        while n < 4 {
+            self.worker.hold();
+            let path: str8 = self.cpu.bus.custom.disk.drives[n].path;
+            let changes: i64 = self.cpu.bus.custom.disk.drives[n].changes;
+            let lost: bool = self.cpu.bus.custom.disk.drives[n].lost;
+            let tried: bool = self.cpu.bus.custom.disk.drives[n].retry_at != 0;
+            let due: bool = self.cpu.bus.custom.disk.drives[n].dirty
+                && (all || self.cpu.bus.custom.disk.drives[n].wants_saving(monotonic_ns()));
+            if due {
+                copy_bytes(self.spare, self.cpu.bus.custom.disk.drives[n].image, 901120);
+                self.cpu.bus.custom.disk.drives[n].dirty = false;
+            }
+            self.worker.release();
+            if lost && !self.lost_told[n] {
+                eprintln!("warning: df{}: the Amiga wrote something that is not in AmigaDOS format. An ADF file cannot hold that: {}", n, path);
+                flush_output();
+            }
+            self.lost_told[n] = lost;
+            if due {
+                let problem: str8 = replace_file(real_path(path), self.spare, 901120);
+                self.worker.hold();
+                // Nothing else changes disks meanwhile: commands and dropped files come from this thread.
+                self.cpu.bus.custom.disk.drives[n].retry_at = 0;
+                if len(problem) > 0 && self.cpu.bus.custom.disk.drives[n].changes == changes {
+                    self.cpu.bus.custom.disk.drives[n].dirty = true;
+                    self.cpu.bus.custom.disk.drives[n].retry_at = monotonic_ns() + 5000000000;
+                }
+                self.worker.release();
+                if len(problem) > 0 && !tried {
+                    eprintln!("error: cannot save the disk in df{}, trying again: {}: {}", n, path, problem);
+                    flush_output();
+                }
+            }
+            n += 1;
+        }
     }
 
     // Answer mla500cli, one command per refresh. Never waits for it.
@@ -95,6 +150,10 @@ impl Machine {
         let going: bool = self.caller.fill(0);
         if self.caller.has_line() {
             let request: str8 = self.caller.text();
+            if same_text(word(request, 0), "insert") || same_text(word(request, 0), "eject")
+                || same_text(word(request, 0), "disconnect") {
+                self.save_disks(true);
+            }
             // Saving a picture takes long and does not touch the machine.
             let shared: bool = !same_text(word(request, 0), "screenshot");
             if shared {
@@ -119,14 +178,17 @@ impl Machine {
             screen.reset_wanted = false;
             self.cpu.reset();
         }
+        self.worker.release();
         if len(screen.dropped) > 0 {
+            self.save_disks(true);
+            self.worker.hold();
             let trouble: str8 = self.cpu.bus.custom.disk.drives[0].insert(screen.dropped);
+            self.worker.release();
             if len(trouble) > 0 {
                 eprintln!("error: {}: {}", screen.dropped, trouble);
             }
             screen.dropped = "";
         }
-        self.worker.release();
     }
 
     // Say what is known about a crash. Programs do this when they read the wrong disk.
@@ -185,6 +247,7 @@ impl Machine {
         var rate_used: f64 = self.sound.rate;
         self.pacer = Pacer::new(screen.refresh_rate(), self.fast);
         self.worker.prepare();
+        self.spare = alloc_bytes(901120);
         self.uploaded = -1;
         unsafe {
             let me: ptr<Machine> = self;
@@ -207,6 +270,7 @@ impl Machine {
         while screen.open {
             self.take_input(&mut screen);
             self.take_commands(&mut screen);
+            self.save_disks(false);
             self.worker.hold();
             // Another speed was chosen, or the display changed its refresh rate.
             looked += 1;
@@ -287,6 +351,7 @@ impl Machine {
         self.stopping = true;
         self.worker.release();
         self.worker.wait();
+        self.save_all();
         self.sound.copy.close();
         self.sound.close();
         screen.close();

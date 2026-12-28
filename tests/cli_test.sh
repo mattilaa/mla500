@@ -42,6 +42,27 @@ works disconnect df1
 expect "df1: not connected" status
 expect "built into" disconnect df0
 
+works create "$dir/new.adf"
+cmp -s "$dir/new.adf" "$dir/a disk.adf" || fail "a new disk is not empty"
+expect "exists already" create "$dir/new.adf"
+works create "$dir/saves.adf" "My Saves"
+grep -q "My Saves" "$dir/saves.adf" || fail "the disk has no name"
+[ "$(stat -f %z "$dir/saves.adf")" = 901120 ] || fail "size of a new disk"
+expect "without : and /" create "$dir/other.adf" "a:b"
+[ -e "$dir/other.adf" ] && fail "a disk with a bad name"
+expect "use create FILE" create
+expect "the drive is empty" protect df0 off
+works insert df0 "$dir/saves.adf"
+expect "saves.adf (write protected)" status
+works protect df0 off
+expect "saves.adf (writable)" status
+expect "protect DRIVE on" protect df0 maybe
+works protect df0 on
+expect "saves.adf (write protected)" status
+chmod a-w "$dir/saves.adf"
+expect "the file is write protected" protect df0 off
+works eject df0
+
 works plug port1 joystick
 expect "port1: joystick" status
 works joystick port1 up fire

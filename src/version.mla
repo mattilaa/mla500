@@ -1,5 +1,6 @@
 /// \file version.mla
-/// \brief The version of the next release. Set by scripts/bump_version.sh, as is version.txt.
+/// \brief The version of the next release. What `mla500 --version` prints.
+/// scripts/bump_version.sh sets it together with version.txt, and a test compares them.
 
 pub fn release_version() -> str8 {
     return "0.2.0";
