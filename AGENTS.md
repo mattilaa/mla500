@@ -8,8 +8,14 @@ Amiga 500 emulator for macOS on Apple Silicon, written in mlang and built with C
   assistant in commit messages or pull requests, including `Co-Authored-By` trailers.
 - Use the [mla500-merge skill](.agents/skills/mla500-merge/SKILL.md) to merge a branch into
   `main` when the maintainer asks. Merging never makes a release.
-- Use the [mla500-release skill](.agents/skills/mla500-release/SKILL.md) for a patch or release,
-  and only when the maintainer asks for one.
+- Release only when the maintainer asks, in this order:
+  [notes](.agents/skills/mla500-release-notes/SKILL.md),
+  [prepare](.agents/skills/mla500-prepare-release/SKILL.md),
+  [release](.agents/skills/mla500-release/SKILL.md),
+  [next version](.agents/skills/mla500-bump-version/SKILL.md). Ask the maintainer before every push,
+  merge and publication on the way.
+- `version.txt` and `src/version.mla` hold the version of the next release. Change them only with
+  `scripts/bump_version.sh`.
 - Build with the mlang release pinned in `subprojects/CMakeLists.txt`, not one from `PATH`.
 - Run the full `ctest` suite after changing the CPU or bus. Do not skip or excuse vector
   cases without documenting why.

@@ -222,4 +222,26 @@ describe the process for people, are in `.agents/skills/`:
 - [mla500-commit](.agents/skills/mla500-commit/SKILL.md): commit with a bulleted list of changes
 - [mla500-merge](.agents/skills/mla500-merge/SKILL.md): merge a branch into `main` after CI passes,
   without making a release
-- [mla500-release](.agents/skills/mla500-release/SKILL.md): publish a patch or release
+- [mla500-release-notes](.agents/skills/mla500-release-notes/SKILL.md): write the notes since the
+  previous release
+- [mla500-prepare-release](.agents/skills/mla500-prepare-release/SKILL.md): run CI, then build the
+  macOS package
+- [mla500-release](.agents/skills/mla500-release/SKILL.md): tag and publish the prepared package
+- [mla500-bump-version](.agents/skills/mla500-bump-version/SKILL.md): set the version of the next release
+
+The release agent in `.claude/agents/` goes through the last four in that order, and asks the
+maintainer before every push, merge and publication.
+
+## Releases
+
+`version.txt` holds the version of the next release.
+
+1. Merge `release-notes/vX.Y.Z.md` into `main`.
+2. Run the **Prepare Release** workflow on `main`. It runs all tests, then builds an installer
+   (`.pkg`) for Macs with Apple silicon and tries it.
+3. Run the **Release** workflow with the number of that run. It tags the tested commit and publishes
+   the same package.
+4. Run `scripts/bump_version.sh` and merge the result.
+
+`packaging/macos/build_pkg.sh` builds the installer locally. It installs into `/usr/local` and is not
+signed.
