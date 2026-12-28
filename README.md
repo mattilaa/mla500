@@ -378,7 +378,7 @@ goes through four steps:
 | --- | --- | --- |
 | 1. Notes | the changes since the previous release are written down | `release-notes/vX.Y.Z.md` on `main` |
 | 2. Prepare | GitHub tests `main` and, only if that passes, builds the installer and tries it | a tested `.pkg`, not public yet |
-| 3. Release | GitHub tags the tested commit and publishes that same `.pkg` | tag `vX.Y.Z` and a GitHub release |
+| 3. Release | `scripts/publish_release.sh` tags the tested commit, and GitHub publishes that same `.pkg` | tag `vX.Y.Z` and a GitHub release |
 | 4. Next version | `version.txt` moves on | ready for the next release |
 
 Steps 2 and 3 are the workflows **Prepare Release** and **Release**. Both are started by hand, so
@@ -387,7 +387,8 @@ gets published.
 
 ### Make a release
 
-You need write access to the repository, and [`gh`](https://cli.github.com) signed in with
+Only the owner of the repository can do this: GitHub refuses changes of `main` and of tags by anyone
+else, and the workflows stop for them. You need [`gh`](https://cli.github.com), signed in with
 `gh auth login`. The example releases 0.1.0.
 
 **1. Write the notes.** Check the version, and what has changed since the last tag:
@@ -436,7 +437,7 @@ open /tmp/mla500-0.1.0/mla500-0.1.0-macos-arm64.pkg
 **3. Release.** This makes the release public. Use the run number of step 2:
 
 ```sh
-gh workflow run release.yml --ref main -f run_id=RUN_ID
+scripts/publish_release.sh RUN_ID
 gh run list --workflow release.yml --limit 1
 gh run watch RELEASE_RUN_ID --exit-status
 gh release view v0.1.0 --web
@@ -458,8 +459,8 @@ gh pr merge --merge
 GitHub needs a few seconds to start a run. If `gh pr checks` finds no checks, or `gh run list` shows
 an older run, wait a moment and repeat the command.
 
-The workflows can also be started on GitHub: **Actions**, the workflow, **Run workflow**. The run
-number is the last part of the address of a run.
+Prepare Release can also be started on GitHub: **Actions**, **Prepare Release**, **Run workflow**. The
+run number is the last part of the address of a run. Release needs the tag, so use the script for it.
 
 ### With the release agent
 
@@ -474,7 +475,7 @@ stopped.
 | Prepare Release says that notes are missing or the version is already released | finish step 1, or step 4 of the last release |
 | A test or the package fails | fix it on a branch, merge that, and repeat step 2 |
 | `main` has moved since step 2 | the release has the older, tested commit; repeat step 2 to include the rest |
-| Release stops halfway | start it again with the same run number; a tag that it made already is used again |
+| Release stops halfway | run `scripts/publish_release.sh` again with the same run number; a tag that it made already is used again |
 | A published release has a bug | do not change it or its tag: fix the bug and release the next version |
 
 The installer needs an Apple silicon Mac with macOS 26 or later. It installs into `/usr/local` and is

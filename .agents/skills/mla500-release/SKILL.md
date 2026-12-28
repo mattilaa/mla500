@@ -20,16 +20,17 @@ description: Publish a prepared mla500 release - tag the tested commit and creat
 3. **Ask the maintainer before publishing.** Show the version, the commit, the link to the run, the
    package and the full notes. Publishing cannot be taken back, so an earlier "make a release" is not
    enough: wait for a yes to exactly this.
-4. Start the workflow with that run, and watch it:
+4. Tag the tested commit and start the workflow, both with this script, and watch it:
 
    ```sh
-   gh workflow run release.yml --ref main -f run_id=RUN_ID
+   scripts/publish_release.sh RUN_ID
    gh run list --workflow release.yml --limit 1
    gh run watch RELEASE_RUN_ID --exit-status
    ```
 
-   It checks the run and the package again, tags the commit and creates the release. If it fails,
-   report why and ask before starting it again. Never make, move or delete the tag or the release by
+   GitHub lets only the owner make tags, so the script does that with their login. The workflow checks
+   the run, the tag and the package again and creates the release. If it fails, report why and ask
+   before running the script again. Never make, move or delete the tag or the release in another way or by
    hand.
 5. Verify that the tag points to `headSha`, and that the release has the notes, the `.pkg` and
    `SHA256SUMS.txt`:
