@@ -80,7 +80,7 @@ permission stays protected.
 ### Launcher
 
 `build/mla500launcher` is a menu in the terminal with all these options. It starts `mla500` and
-stays open. By default it uses the `smooth` filter and a 32 frame audio buffer.
+stays open. By default it uses a 32 frame audio buffer.
 
 ```sh
 build/mla500launcher
@@ -211,13 +211,13 @@ game may need an entry of their own. The list is
 
 ### Filters
 
-`--filter` selects `crt` (a tube TV), `smooth` (staircases become diagonals), `sharp` (even
+`--filter` selects `smooth` (staircases become diagonals, the default), `crt` (a tube TV), `sharp` (even
 pixels at any size) or `raw`. The tube is adjusted with `--scanlines`, `--curvature`,
 `--mask`, `--glow`, `--softness` and `--vignette`, each from 0 to 100, and `--brightness`
 works with every filter:
 
 ```sh
-build/mla500 --demo --scanlines 90 --mask 50 --curvature 0
+build/mla500 --demo --filter crt --scanlines 90 --mask 50 --curvature 0
 ```
 
 `--screenshot FILE` writes a PNG of a frame without opening a window.
