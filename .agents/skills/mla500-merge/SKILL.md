@@ -29,8 +29,14 @@ Merge only the branch the maintainer named, or the current branch if they said s
 4. Merge exactly the commit that was tested, keeping its individual commits:
 
    ```sh
-   gh pr merge NUMBER --merge --match-head-commit HEAD_SHA
+   gh pr merge NUMBER --merge --admin --match-head-commit HEAD_SHA
    ```
+
+   GitHub lets only the owner change `main`, so a pull request is `BLOCKED` even when CI has passed,
+   and `--admin` uses the owner's right to merge it. It also skips GitHub's own checks. Use it only
+   for a merge that the maintainer asked for, and only after step 3 has shown that CI succeeded on
+   exactly HEAD_SHA and that the pull request is `MERGEABLE`. If the merge still fails, report the
+   error; never change or switch off the rules of the repository to get it through.
 
 5. Update the local `main` with `git switch main` and `git pull --ff-only`. Confirm that the
    pull request is `MERGED` and watch the **Build and Test** run on `main`.
