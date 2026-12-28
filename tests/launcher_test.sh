@@ -23,7 +23,7 @@ dir=$(mktemp -d /tmp/mla500-test.XXXXXX)
 trap 'rm -rf "$dir"' EXIT
 printf 'rom=/a b.rom\nsync=60\n' > "$dir/game.mla500"
 out=$(cd "$dir" && "$1/mla500launcher" --preset game.mla500 --df0 disk.adf --print)
-[[ $out == *"/mla500 --rom '/a b.rom' --df0 "*"/disk.adf --filter smooth --sync 60 --audio-buffer 32" ]] || fail "print: $out"
+[[ $out == *"/mla500 --rom '/a b.rom' --df0 "*"/disk.adf --sync 60 --audio-buffer 32" ]] || fail "print: $out"
 "$1/mla500launcher" --preset "$1/CMakeCache.txt" --print 2>&1 | grep -q 'not an mla500 preset' || fail "wrong file"
 "$1/mla500launcher" < /dev/null 2>&1 | grep -q 'needs a terminal' || fail "no terminal"
 exit $failed

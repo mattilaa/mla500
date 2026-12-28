@@ -72,7 +72,7 @@ fn main(argc: i32, args: list<str8>) -> i32 {
     ap.option("blend", "", "Mix neighbouring frames when the display rate does not fit: on, off or auto (only below 100 Hz)", "auto");
     ap.flag("true-pitch", "", "With --sync 60, keep the pitch of the sound. Long samples get cut short");
     ap.flag("fullscreen", "", "Start in full screen");
-    ap.option("filter", "", "crt (tube TV), smooth (rounded edges), sharp or raw", "crt");
+    ap.option("filter", "", "smooth (rounded edges), crt (tube TV), sharp or raw", "smooth");
     ap.option("scanlines", "", "crt: dark gaps between lines, 0-100", "60");
     ap.option("curvature", "", "crt: bulge of the glass, 0-100", "30");
     ap.option("mask", "", "crt: strength of the colour stripes, 0-100", "25");

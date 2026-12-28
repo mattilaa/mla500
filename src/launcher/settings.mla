@@ -141,7 +141,7 @@ impl Settings {
         s.add("write-df3", "Write to DF3", Kind::Toggle, "off", "off", "Let the Amiga write to the disk in DF3, for example to save a game. This changes the ADF file.");
         s.number("drives", "Connected drives", 1, 4, 1, "1", "1", "Number of connected floppy drives, also empty ones. Drives with a disk above are always connected.");
         s.sections.push("Picture");
-        s.choice("filter", "Filter", Kind::Choice, "smooth\tcrt\tsharp\traw", "crt", "smooth", "smooth: rounded edges. crt: a tube TV, adjusted under Tube TV. sharp: exact pixels in the right shape. raw: plain pixels.");
+        s.choice("filter", "Filter", Kind::Choice, "smooth\tcrt\tsharp\traw", "smooth", "smooth", "smooth: rounded edges. crt: a tube TV, adjusted under Tube TV. sharp: exact pixels in the right shape. raw: plain pixels.");
         s.choice("sync", "Frames a second", Kind::Choice, "50\t60", "50", "50", "50: the original speed of a PAL Amiga. In full screen the display switches to 50 Hz if it can. 60: like a US machine, 20% faster and perfectly even on 60 and 120 Hz displays.");
         s.add("fullscreen", "Full screen", Kind::Toggle, "off", "off", "Start in full screen. Left Cmd+F changes it while the game runs.");
         s.choice("blend", "Mix frames", Kind::Choice, "auto\ton\toff", "auto", "auto", "Mix neighbouring frames when the display rate does not fit. auto: only on displays below 100 Hz.");

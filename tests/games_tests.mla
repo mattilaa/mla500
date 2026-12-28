@@ -141,6 +141,7 @@ fn test_lists() -> void {
     let boulder: str8 = Games::find("d24ec1165b4f6f97");
     expect_eq_i64(4, Games::speed_of(boulder));
     expect_true(same_text("Boulder Dash (1993)", Games::name_of(boulder)));
+    expect_eq_i64(4, Games::speed_of(Games::find("68ed7159e0927a94")));
     expect_true(len(Games::find("0000000000000001")) == 0);
     expect_true(len(Games::remember("0000000000000001", 0, "")) > 0);
     // The user's list wins.

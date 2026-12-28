@@ -30,7 +30,7 @@ fn put(s: &mut Settings, name: str8, value: str8) -> bool {
 #[test]
 fn test_defaults() -> void {
     let s: Settings = Settings::new("");
-    assert!(same_text(s.command("mla500"), "mla500 --filter smooth --audio-buffer 32"));
+    assert!(same_text(s.command("mla500"), "mla500 --audio-buffer 32"));
 }
 
 #[test]
@@ -42,7 +42,7 @@ fn test_command() -> void {
     assert!(put(&mut s, "fullscreen", "on"));
     assert!(put(&mut s, "audio-copy", "BlackHole 2ch"));
     assert!(same_text(s.command("mla500"),
-        "mla500 --rom '/roms/kick 1.3.rom' --df0 '/adfs/it'\\''s.adf' --fullscreen --audio-buffer 32 --audio-copy 'BlackHole 2ch'"));
+        "mla500 --rom '/roms/kick 1.3.rom' --df0 '/adfs/it'\\''s.adf' --filter crt --fullscreen --audio-buffer 32 --audio-copy 'BlackHole 2ch'"));
 }
 
 #[test]
