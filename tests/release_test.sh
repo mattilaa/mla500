@@ -46,6 +46,26 @@ grep -qF 'return "1.0.0";' src/version.mla || fail "version.mla"
 echo 1.0.1 > version.txt
 expect "another version" "$check"
 
+# Changes that need no build.
+only=$1/only_documents.sh
+save clean
+base=$(git rev-parse HEAD)
+! "$only" "$base" || fail "no change"
+mkdir -p .agents/skills/x licenses && echo a | tee README.md release-notes/v1.0.0.md .agents/skills/x/SKILL.md licenses/SDL.txt > /dev/null
+save documents
+"$only" "$base" || fail "only documents"
+mkdir -p tests
+for file in version.txt CMakeLists.txt tests/CMakeLists.txt tests/m68k_vectors.txt src/main.mla; do
+    base=$(git rev-parse HEAD)
+    echo 1.0.2 > "$file"
+    save "$file"
+    ! "$only" "$base" || fail "$file needs a build"
+done
+base=$(git rev-parse HEAD)
+git mv src/version.mla release-notes/version.md
+save moved
+! "$only" "$base" || fail "a source file that moved needs a build"
+
 # Resolved issues, with a gh that answers from files.
 mkdir "$dir/bin" "$dir/gh"
 cat > "$dir/bin/gh" <<'GH'
