@@ -66,6 +66,41 @@ git mv src/version.mla release-notes/version.md
 save moved
 ! "$only" "$base" || fail "a source file that moved needs a build"
 
+# Publishing: a gh that knows one run and writes down which workflow is started.
+mkdir "$dir/bin2"
+cat > "$dir/bin2/gh" <<'GH'
+#!/bin/bash
+case "$1 $2" in
+    "run view") cat "$GH_RUN" ;;
+    "release view") [ -e "$GH_RUN.published" ] ;;
+    "workflow run") echo "$*" >> "$GH_RUN.started" ;;
+    *) exit 1 ;;
+esac
+GH
+chmod +x "$dir/bin2/gh"
+publish() { PATH="$dir/bin2:$PATH" GH_RUN="$dir/run" "$1/publish_release.sh" "${@:2}"; }
+git clone -q "$dir/origin" "$dir/publish" && cd "$dir/publish" && git checkout -q -b main
+mkdir release-notes && echo 2.0.0 > version.txt && echo "- New" > release-notes/v2.0.0.md
+save release && git push -q origin main
+commit=$(git rev-parse HEAD)
+echo later > other && save later && git push -q origin main
+expect "give the number" publish "$1" x
+echo "Prepare Release|workflow_dispatch|failure|main|$commit" > "$dir/run"
+expect "not a successful" publish "$1" 7
+echo "Build and Test|push|success|main|$commit" > "$dir/run"
+expect "not a successful" publish "$1" 7
+[ -z "$(git ls-remote --tags origin v2.0.0)" ] || fail "a tag without a tested run"
+echo "Prepare Release|workflow_dispatch|success|main|$commit" > "$dir/run"
+expect "v2.0.0 is on $commit" publish "$1" 7
+[ "$(git ls-remote origin 'refs/tags/v2.0.0^{}' | cut -f1)" = "$commit" ] || fail "the tag is not on the tested commit"
+expect "v2.0.0 is on $commit" publish "$1" 7
+[ "$(sort -u "$dir/run.started")" = "workflow run release.yml --ref main -f run_id=7" ] || fail "workflow: $(cat "$dir/run.started")"
+echo "Prepare Release|workflow_dispatch|success|main|$(git rev-parse HEAD)" > "$dir/run"
+expect "on another commit" publish "$1" 7
+touch "$dir/run.published"
+expect "already published" publish "$1" 7
+cd "$dir/work" || exit 1
+
 # Resolved issues, with a gh that answers from files.
 mkdir "$dir/bin" "$dir/gh"
 cat > "$dir/bin/gh" <<'GH'

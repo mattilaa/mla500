@@ -23,7 +23,7 @@ Stop and ask the maintainer before each of these, every time:
 
 - pushing a branch or opening a pull request
 - merging a pull request
-- starting the Release workflow, which makes the tag and the public release
+- running `scripts/publish_release.sh`, which makes the tag and the public release
 - changing the planned version
 - starting a failed Release workflow again
 
