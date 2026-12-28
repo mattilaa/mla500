@@ -45,4 +45,39 @@ expect "0.10.0 -> 1.0.0" "$bump" major
 grep -qF 'return "1.0.0";' src/version.mla || fail "version.mla"
 echo 1.0.1 > version.txt
 expect "another version" "$check"
+
+# Resolved issues, with a gh that answers from files.
+mkdir "$dir/bin" "$dir/gh"
+cat > "$dir/bin/gh" <<'GH'
+#!/bin/bash
+# gh pr|issue view NUMBER --json FIELDS --jq FILTER
+[ -f "$GH_FILES/$1-$3" ] || { echo "no $1 $3" >&2; exit 1; }
+exec jq -r "$7" "$GH_FILES/$1-$3"
+GH
+chmod +x "$dir/bin/gh"
+export PATH="$dir/bin:$PATH" GH_FILES=$dir/gh
+# pull NUMBER ISSUES: a merged pull request that closes ISSUES, like 1,2
+pull() {
+    echo "{\"closingIssuesReferences\":[$(sed -E 's/([0-9]+)/{"number":\1}/g' <<< "$2")]}" > "$GH_FILES/pr-$1"
+    git checkout -q -b "b$1" && save "work $1" && git checkout -q main
+    git merge -q --no-ff -m "Merge pull request #$1 from me/branch" "b$1"
+}
+issue() { echo "{\"number\":$1,\"title\":\"$2\",\"state\":\"$3\",\"stateReason\":\"$4\"}" > "$GH_FILES/issue-$1"; }
+save four
+issue 1 Old CLOSED COMPLETED
+issue 2 Disks CLOSED COMPLETED
+issue 3 Declined CLOSED NOT_PLANNED
+issue 4 Again OPEN REOPENED
+issue 12 Sound CLOSED COMPLETED
+pull 20 1
+git tag v1.0.0
+pull 21 12,3
+pull 22 ""
+pull 23 2,4,12
+tab=$(printf '\t')
+[ "$("$1/resolved_issues.sh" v1.0.0)" = "#2${tab}Disks${tab}#23
+#12${tab}Sound${tab}#21" ] || fail "resolved issues: $("$1/resolved_issues.sh" v1.0.0 2>&1)"
+[ "$("$1/resolved_issues.sh")" = "$("$1/resolved_issues.sh" v1.0.0)" ] || fail "the previous tag"
+rm "$GH_FILES/issue-2"
+! "$1/resolved_issues.sh" > /dev/null 2>&1 || fail "an error of gh was ignored"
 exit 0

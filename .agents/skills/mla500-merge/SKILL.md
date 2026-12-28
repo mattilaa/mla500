@@ -13,7 +13,8 @@ Merge only the branch the maintainer named, or the current branch if they said s
 1. Check that the working tree is clean and the branch is pushed. Commit intended changes with
    the [mla500-commit skill](../mla500-commit/SKILL.md); ask about any others.
 2. Find the pull request with `gh pr view BRANCH`, or open one to `main` with a bulleted body.
-   Update the description if later commits made it incomplete.
+   Update the description if later commits made it incomplete. If it finishes an issue, it needs a
+   line `Closes #N`: see the [mla500-issue skill](../mla500-issue/SKILL.md).
 3. Record the head SHA and wait for its **Build and Test** run to succeed:
 
    ```sh
@@ -32,7 +33,7 @@ Merge only the branch the maintainer named, or the current branch if they said s
 
 5. Update the local `main` with `git switch main` and `git pull --ff-only`. Confirm that the
    pull request is `MERGED` and watch the **Build and Test** run on `main`.
-6. Report the merge commit and CI result. Keep the branch unless asked to delete it, and start
+6. Report the merge commit, the CI result and the issues that GitHub closed. Keep the branch unless asked to delete it, and start
    further work on a new branch from `main`.
 
 Never push directly to `main` or force-push it. Merge messages follow the same rule as commits:

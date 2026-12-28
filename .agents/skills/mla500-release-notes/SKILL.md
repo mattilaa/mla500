@@ -19,6 +19,12 @@ description: Write the notes of the next mla500 release, release-notes/vX.Y.Z.md
    git log --no-merges --reverse --format='%h %s%n%b' vPREVIOUS..origin/main
    ```
 
+   List the issues that these changes resolve:
+
+   ```sh
+   scripts/resolved_issues.sh vPREVIOUS
+   ```
+
    Read the diff where a message does not say what changes for the user. If nothing changed for
    users, say so and stop.
 3. Check that the version fits: only fixes for a patch (`X.Y.Z+1`), new features for a minor
@@ -29,6 +35,9 @@ description: Write the notes of the next mla500 release, release-notes/vX.Y.Z.md
    - One `- ` bullet per change a user notices, in plain words, with the option or command to use.
    - Join commits that belong together. Leave out refactoring, tests, CI and fixes for bugs that no
      release had.
+   - End the bullet of each resolved issue with its number, like `(#17)`. Every issue the script lists
+     that a user notices needs a bullet. Leave out issues it does not list: they are open or declined.
+   - Take a known limit out if a resolved issue removed it. Never announce open issues.
    - State only what the commits, the code or `README.md` show. Known limits are in the README.
    - Leave out install instructions: the Release workflow adds them.
 5. Run `scripts/check_release.sh` and commit with the
