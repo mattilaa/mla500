@@ -32,14 +32,8 @@ for name in "${programs[@]}"; do
 done
 sdl=$stage/lib/mla500/libSDL3.0.dylib
 install -m 755 "$build/subprojects/sdl-install/lib/libSDL3.0.dylib" "$sdl"
-install -m 644 "$root/README.md" "$root/LICENSE" "$stage/share/doc/mla500/"
-{
-    echo "mla500 contains parts of these projects."
-    printf '\n======== mlang ========\n\n'
-    cat "$root/subprojects/mlang/LICENSE"
-    printf '\n======== SDL ========\n\n'
-    cat "$root/subprojects/sdl/LICENSE.txt"
-} > "$stage/share/doc/mla500/THIRD_PARTY_LICENSES.txt"
+install -m 644 "$root/README.md" "$root/LICENSE" "$root/THIRD_PARTY_NOTICES.md" "$stage/share/doc/mla500/"
+"$here/licenses.sh" "$root" > "$stage/share/doc/mla500/THIRD_PARTY_LICENSES.txt"
 
 # The build looks for SDL in the build folder.
 rpaths() { otool -l "$1" | awk '/LC_RPATH/ { found = 1 } found && $1 == "path" { print $2; found = 0 }'; }
@@ -47,6 +41,9 @@ while read -r path; do
     install_name_tool -delete_rpath "$path" "$stage/bin/mla500" 2>/dev/null
 done < <(rpaths "$stage/bin/mla500")
 install_name_tool -add_rpath @executable_path/../lib/mla500 "$stage/bin/mla500" 2>/dev/null
+
+# Its licence (LGPL) needs more than a notice.
+[ "$(strings "$sdl" | grep -c 'libusb-1\.0' || true)" = 0 ] || die "SDL is built with libusb"
 
 # Other Macs have only the system's libraries.
 for file in "$stage"/bin/* "$sdl"; do
@@ -93,7 +90,8 @@ expected="./bin/mla500
 ./lib/mla500/libSDL3.0.dylib
 ./share/doc/mla500/LICENSE
 ./share/doc/mla500/README.md
-./share/doc/mla500/THIRD_PARTY_LICENSES.txt"
+./share/doc/mla500/THIRD_PARTY_LICENSES.txt
+./share/doc/mla500/THIRD_PARTY_NOTICES.md"
 [ "$files" = "$expected" ] || die "unexpected files in the package: $files"
 [ "$(rpaths "$payload/bin/mla500")" = "@executable_path/../lib/mla500" ] || die "wrong library path"
 [ "$("$payload/bin/mla500" --version)" = "mla500 $version" ] || die "the packaged mla500 does not start"

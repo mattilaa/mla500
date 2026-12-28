@@ -232,6 +232,12 @@ describe the process for people, are in `.agents/skills/`:
 The release agent in `.claude/agents/` goes through the last four in that order, and asks the
 maintainer before every push, merge and publication.
 
+## Licences
+
+mla500 is under the [MIT License](LICENSE). The programs contain parts of mlang (MIT), and the
+installer includes SDL (zlib) with some code of others under similar terms: see
+[THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
+
 ## Releases
 
 `version.txt` holds the version of the next release.
