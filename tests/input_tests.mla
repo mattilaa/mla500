@@ -1,5 +1,5 @@
 /// \file input_tests.mla
-/// \brief Mouse, joystick and keyboard as software sees them, and SDL key codes.
+/// \brief Mouse, joystick and keyboard as software sees them, and USB key codes.
 
 mod std::testing;
 mod amiga::bus;

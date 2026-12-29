@@ -7,7 +7,7 @@ foreach(name bus_tests blitter_tests chip_tests cpu_tests display_tests floppy_t
     file(MAKE_DIRECTORY "${workdir}")
     set(flags)
     if(name STREQUAL "screen_tests")
-        set(flags ${MLA500_SDL_FLAGS})
+        set(flags ${MLA500_WINDOW_FLAGS})
     endif()
     add_test(NAME ${name}
         COMMAND ${MLA500_MLANG} -O0 ${flags} --tests "${CMAKE_CURRENT_SOURCE_DIR}/${name}.mla"
@@ -37,7 +37,7 @@ set_tests_properties(cli_version PROPERTIES LABELS unit PASS_REGULAR_EXPRESSION 
 
 add_test(NAME release_scripts COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/release_test.sh" "${PROJECT_SOURCE_DIR}/scripts")
 set_tests_properties(release_scripts PROPERTIES LABELS unit)
-# Stops when an update of SDL or mlang changes a licence.
+# Stops when an update of mlang changes a licence.
 add_test(NAME licenses COMMAND "${PROJECT_SOURCE_DIR}/scripts/update_licenses.sh" --check)
 set_tests_properties(licenses PROPERTIES LABELS unit)
 

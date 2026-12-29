@@ -22,7 +22,7 @@ Kickstart 1.3 boots AmigaDOS disks.
 
 ## Build
 
-Requires CMake 3.24+, Ninja, Xcode command line tools and Homebrew libraries:
+Requires CMake 3.24+, Ninja, the command line tools of Xcode 26 or newer, and Homebrew libraries:
 
 ```sh
 brew install cmake ninja llvm z3 zstd openssl
@@ -31,8 +31,9 @@ cmake --build build --parallel
 ```
 
 The first build downloads [mlang](https://github.com/mattilaa/mlang) v0.4.8 into
-`subprojects/mlang` and compiles it. An `mlang` already on your `PATH` is not used. The
-same goes for [SDL](https://github.com/libsdl-org/SDL) 3.4.22. It also downloads 52 MB of CPU test vectors; turn that off with `-DMLA500_CPU_VECTORS=OFF`.
+`subprojects/mlang` and compiles it. An `mlang` already on your `PATH` is not used. It also
+downloads 52 MB of CPU test vectors; turn that off with `-DMLA500_CPU_VECTORS=OFF`. The programs need
+no other libraries than those of macOS.
 
 ## Run
 
@@ -251,6 +252,8 @@ builds and tests every pull request and `main`.
   sprites; floppy drive; input devices
 - `src/m68k/`: 68000 state and exceptions, addressing modes, arithmetic, decoding
 - `src/video/`: window, Metal filter shader and frame pacing
+- `src/mac/`: the window, input and drawing with AppKit, Metal and GameController, in Swift with C
+  functions for mlang
 - `src/audio/`: the four-channel processor and the sound output
 - `src/control/`: commands, and the socket between the two programs
 - `src/main.mla`, `src/emulator.mla`: `mla500` options and main loop; `src/cli.mla`: `mla500cli`
@@ -281,8 +284,7 @@ Wishes and bugs are GitHub issues: see [Issues](#issues).
 
 ## Licences
 
-mla500 is under the [MIT License](LICENSE). The programs contain parts of mlang (MIT), and the
-installer includes SDL (zlib) with some code of others under similar terms: see
+mla500 is under the [MIT License](LICENSE). The programs contain parts of mlang (MIT): see
 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
 
 ## Issues

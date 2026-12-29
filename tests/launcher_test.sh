@@ -63,6 +63,8 @@ play() {
         expect Launch; send r; expect {started}; expect -timeout 2 {no such thing}; send q; expect eof"
 }
 screen=$(play)
+# The launcher does not wait for open.
+for _ in {1..50}; do [ -s "$dir/opened" ] && break; sleep 0.1; done
 [ "$(cat "$dir/opened" 2>/dev/null)" = "-b test.terminal" ] || fail "the launcher did not come back"
 [[ $screen == *started* && $screen != *"game ended"* ]] || fail "message after a game"
 touch "$dir/broken"
