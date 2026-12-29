@@ -2,10 +2,13 @@
 // this file offers C functions, used by src/video/screen.mla. Except for the display link, all of it
 // runs on the main thread. Functions that can fail return a message, or "" if all is well.
 //
-// Events have the layout of SDL's, so that both versions share the code that reads them.
+// An event is 32 words, the first of which is its kind. Keys have their USB code in word 6, the letter in
+// word 7, modifiers in word 8 and 0x100 in word 9 if they repeat. Movement is in words 9 and 10, as
+// floats, the mouse button in word 6, and the address of the path of a dropped file in words 10 and 11.
 
 import Carbon.HIToolbox
 import Cocoa
+import GameController
 import ImageIO
 import IOKit.hidsystem
 import Metal
@@ -56,7 +59,7 @@ func pushButton(down: Bool, _ button: UInt32) {
     events.append(event)
 }
 
-// macOS key codes to USB ones, which name key positions as SDL's scancodes do.
+// macOS key codes to USB ones, which name key positions.
 let scancodes: [Int: UInt32] = {
     let rows: [(UInt32, [Int])] = [
         (4, [kVK_ANSI_A, kVK_ANSI_B, kVK_ANSI_C, kVK_ANSI_D, kVK_ANSI_E, kVK_ANSI_F, kVK_ANSI_G, kVK_ANSI_H,
@@ -541,6 +544,21 @@ public func macNextEvent(_ memory: UnsafeMutablePointer<UInt32>) -> Bool {
 
 @_cdecl("mac_push_event")
 public func macPushEvent(_ memory: UnsafePointer<UInt32>) { events.append(Event(copyOf: memory)) }
+
+// Joystick bits of the first game controller: up, down, left, right, and two buttons.
+@_cdecl("mac_stick")
+public func macStick() -> UInt32 {
+    guard gameWindow != nil else { return 0 }
+    return autoreleasepool {
+        guard let pad = GCController.controllers().lazy.compactMap(\.extendedGamepad).first else { return 0 }
+        let (stick, cross, half) = (pad.leftThumbstick, pad.dpad, Float(0.5))
+        return (cross.up.isPressed || stick.yAxis.value > half ? 1 : 0)
+            | (cross.down.isPressed || stick.yAxis.value < -half ? 2 : 0)
+            | (cross.left.isPressed || stick.xAxis.value < -half ? 4 : 0)
+            | (cross.right.isPressed || stick.xAxis.value > half ? 8 : 0)
+            | (pad.buttonA.isPressed ? 16 : 0) | (pad.buttonB.isPressed ? 32 : 0)
+    }
+}
 
 @_cdecl("mac_capture_mouse")
 public func macCaptureMouse(_ on: Bool) {

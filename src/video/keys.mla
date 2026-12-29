@@ -1,5 +1,5 @@
 /// \file keys.mla
-/// \brief SDL scancodes, which name key positions, to Amiga raw key codes.
+/// \brief USB key codes, which name key positions, to Amiga raw key codes.
 
 pub struct Keys {
     var unused: i32;

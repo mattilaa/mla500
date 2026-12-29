@@ -7,7 +7,7 @@ foreach(name bus_tests blitter_tests chip_tests cpu_tests display_tests floppy_t
     file(MAKE_DIRECTORY "${workdir}")
     set(flags)
     if(name STREQUAL "screen_tests")
-        set(flags ${MLA500_SDL_FLAGS})
+        set(flags ${MLA500_WINDOW_FLAGS})
     endif()
     add_test(NAME ${name}
         COMMAND ${MLA500_MLANG} -O0 ${flags} --tests "${CMAKE_CURRENT_SOURCE_DIR}/${name}.mla"
@@ -15,16 +15,8 @@ foreach(name bus_tests blitter_tests chip_tests cpu_tests display_tests floppy_t
     set_tests_properties(${name} PROPERTIES LABELS unit)
 endforeach()
 
-set(workdir "${CMAKE_BINARY_DIR}/run/screen_tests_metal")
-file(MAKE_DIRECTORY "${workdir}")
-add_test(NAME screen_tests_metal
-    COMMAND "${CMAKE_COMMAND}" -E env MLA500_TEST_METAL=1
-        ${MLA500_MLANG} -O0 ${MLA500_SDL_FLAGS} --tests "${CMAKE_CURRENT_SOURCE_DIR}/screen_tests.mla"
-    WORKING_DIRECTORY "${workdir}")
-set_tests_properties(screen_tests_metal PROPERTIES LABELS unit)
-
 # Machines without a usable GPU, such as some virtual ones, cannot run the filters.
-set_tests_properties(screen_tests screen_tests_metal PROPERTIES SKIP_REGULAR_EXPRESSION "no GPU")
+set_tests_properties(screen_tests PROPERTIES SKIP_REGULAR_EXPRESSION "no GPU")
 
 add_test(NAME cli_remote_control COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/cli_test.sh" "${CMAKE_BINARY_DIR}")
 set_tests_properties(cli_remote_control PROPERTIES LABELS unit SKIP_RETURN_CODE 77 TIMEOUT 60)
@@ -45,7 +37,7 @@ set_tests_properties(cli_version PROPERTIES LABELS unit PASS_REGULAR_EXPRESSION 
 
 add_test(NAME release_scripts COMMAND "${CMAKE_CURRENT_SOURCE_DIR}/release_test.sh" "${PROJECT_SOURCE_DIR}/scripts")
 set_tests_properties(release_scripts PROPERTIES LABELS unit)
-# Stops when an update of SDL or mlang changes a licence.
+# Stops when an update of mlang changes a licence.
 add_test(NAME licenses COMMAND "${PROJECT_SOURCE_DIR}/scripts/update_licenses.sh" --check)
 set_tests_properties(licenses PROPERTIES LABELS unit)
 

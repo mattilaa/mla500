@@ -18,55 +18,9 @@ use video::pacing::*;
 use control::words::*;
 use video::shader::*;
 
-// The SDL3 functions used here. Structures are passed as raw memory, laid out as in the
-// SDL 3.4 headers.
-extern fn SDL_Init(flags: u32) -> bool;
-extern fn SDL_Quit() -> void;
-extern fn SDL_GetError() -> str8;
-extern fn SDL_strdup(text: str8) -> ptr<u8>;
-extern fn SDL_DelayNS(ns: u64) -> void;
-extern fn SDL_PollEvent(event: ptr<u8>) -> bool;
-extern fn SDL_SetWindowRelativeMouseMode(window: ptr<u8>, enabled: bool) -> bool;
-extern fn SDL_OpenGamepad(id: u32) -> ptr<u8>;
-extern fn SDL_CloseGamepad(gamepad: ptr<u8>) -> void;
-extern fn SDL_GamepadConnected(gamepad: ptr<u8>) -> bool;
-extern fn SDL_GetGamepadButton(gamepad: ptr<u8>, button: i32) -> bool;
-extern fn SDL_GetGamepadAxis(gamepad: ptr<u8>, axis: i32) -> i16;
-extern fn SDL_PushEvent(event: ptr<u8>) -> bool;
 extern fn strdup(text: ptr<u8>) -> str8;
 
-extern fn SDL_CreateWindow(title: str8, w: i32, h: i32, flags: u64) -> ptr<u8>;
-extern fn SDL_GetWindowFlags(window: ptr<u8>) -> u64;
-extern fn SDL_SetWindowFullscreen(window: ptr<u8>, fullscreen: bool) -> bool;
-extern fn SDL_SetWindowFullscreenMode(window: ptr<u8>, mode: ptr<f32>) -> bool;
-extern fn SDL_GetClosestFullscreenDisplayMode(display: u32, w: i32, h: i32, refresh: f32, dense: bool, mode: ptr<f32>) -> bool;
-extern fn SDL_GetDesktopDisplayMode(display: u32) -> ptr<f32>;
-extern fn SDL_GetDisplayForWindow(window: ptr<u8>) -> u32;
-extern fn SDL_GetCurrentDisplayMode(display: u32) -> ptr<f32>;
-
-extern fn SDL_CreateGPURenderer(device: ptr<u8>, window: ptr<u8>) -> ptr<u8>;
-extern fn SDL_GetGPURendererDevice(renderer: ptr<u8>) -> ptr<u8>;
-extern fn SDL_CreateGPUShader(device: ptr<u8>, info: ptr<u8>) -> ptr<u8>;
-extern fn SDL_CreateGPURenderState(renderer: ptr<u8>, info: ptr<u8>) -> ptr<u8>;
-extern fn SDL_SetGPURenderStateFragmentUniforms(state: ptr<u8>, slot: u32, data: ptr<f32>, size: u32) -> bool;
-extern fn SDL_SetGPURenderState(renderer: ptr<u8>, state: ptr<u8>) -> bool;
-
-extern fn SDL_SetRenderVSync(renderer: ptr<u8>, vsync: i32) -> bool;
-extern fn SDL_GetCurrentRenderOutputSize(renderer: ptr<u8>, w: ptr<i32>, h: ptr<i32>) -> bool;
-extern fn SDL_CreateTexture(renderer: ptr<u8>, format: u32, access: i32, w: i32, h: i32) -> ptr<u8>;
-extern fn SDL_SetTextureBlendMode(texture: ptr<u8>, mode: u32) -> bool;
-extern fn SDL_UpdateTexture(texture: ptr<u8>, rect: ptr<i32>, pixels: ptr<u32>, pitch: i32) -> bool;
-extern fn SDL_SetRenderTarget(renderer: ptr<u8>, texture: ptr<u8>) -> bool;
-extern fn SDL_SetRenderDrawColor(renderer: ptr<u8>, r: u8, g: u8, b: u8, a: u8) -> bool;
-extern fn SDL_RenderClear(renderer: ptr<u8>) -> bool;
-extern fn SDL_RenderTexture(renderer: ptr<u8>, texture: ptr<u8>, src: ptr<u8>, dst: ptr<f32>) -> bool;
-extern fn SDL_RenderPresent(renderer: ptr<u8>) -> bool;
-extern fn SDL_RenderReadPixels(renderer: ptr<u8>, rect: ptr<u8>) -> ptr<u8>;
-extern fn SDL_SavePNG(surface: ptr<u8>, path: str8) -> bool;
-extern fn SDL_ReadSurfacePixel(surface: ptr<u8>, x: i32, y: i32, r: ptr<u8>, g: ptr<u8>, b: ptr<u8>, a: ptr<u8>) -> bool;
-extern fn SDL_DestroySurface(surface: ptr<u8>) -> void;
-
-// The same with Apple's frameworks, in src/mac/window.swift.
+// Made with Apple's frameworks, in src/mac/window.swift.
 extern fn mac_open_window(shader: str8, w: i32, h: i32) -> str8;
 extern fn mac_open_offscreen(shader: str8, w: i32, h: i32) -> str8;
 extern fn mac_close() -> void;
@@ -83,6 +37,7 @@ extern fn mac_output_size(w: ptr<i32>, h: ptr<i32>) -> void;
 extern fn mac_draw(settings: ptr<f32>) -> void;
 extern fn mac_present() -> void;
 extern fn mac_pixel(x: i32, y: i32) -> u32;
+extern fn mac_stick() -> u32;
 extern fn mac_save(path: str8) -> str8;
 
 /// Display and input settings. Amounts are 0 to 1, and only `brightness` affects every filter.
@@ -99,8 +54,6 @@ pub struct Look {
     // Mouse counts per point of movement, and whether the arrow keys are a joystick.
     var mouse_speed: f32;
     var arrows: bool;
-    // Use Apple's frameworks instead of SDL. Cannot change while the screen is open.
-    var metal: bool;
 };
 
 impl Look {
@@ -156,14 +109,6 @@ impl Look {
 
 pub struct Screen {
     var look: Look;
-    var window: ptr<u8>;
-    var renderer: ptr<u8>;
-    var state: ptr<u8>;
-    var texture: ptr<u8>;
-    // Made by the first pass of the shader.
-    var linear: ptr<u8>;
-    // Drawn into instead of a window, for screenshots and tests.
-    var target: ptr<u8>;
     var event: ptr<u8>;
     var uniforms: ptr<f32>;
     // Half of the texture with the newest picture.
@@ -174,7 +119,6 @@ pub struct Screen {
     var fullscreen: bool;
     // The 60 Hz mode.
     var fast: bool;
-    var full_mode: ptr<f32>;
     // Requests for the main loop: a file dropped on the window ("" if none), and a reset.
     var dropped: str8;
     var reset_wanted: bool;
@@ -185,113 +129,31 @@ pub struct Screen {
     // Amiga keys that are down, one bit each, and joystick bits from the arrow keys.
     var held_keys: fixedarray<u32, 4>;
     var key_stick: u32;
-    var gamepad: ptr<u8>;
 };
 
 impl Screen {
-    fn missing(pointer: ptr<u8>) -> bool {
-        unsafe {
-            return ptr_address(pointer) == 0u64;
-        }
-    }
-
-    fn null() -> ptr<u8> {
-        unsafe {
-            return ptr_from_address<u8>(0u64);
-        }
-    }
-
-    // What both versions need.
-    fn prepare(self: &mut Self) -> void {
+    // What a window and a picture in memory both need.
+    fn prepare(self: &mut Self, look: Look) -> void {
+        self.look = look;
         self.event = alloc_bytes(128);
         unsafe {
             self.uniforms = ptr_from_address<f32>(ptr_address(alloc_bytes(64)));
         }
         self.open = true;
         self.dropped = "";
-        self.gamepad = Screen::null();
-    }
-
-    // Create the renderer, the shader and the texture. Returns an error message or "".
-    fn start(self: &mut Self) -> str8 {
-        unsafe {
-            self.renderer = SDL_CreateGPURenderer(Screen::null(), self.window);
-            if Screen::missing(self.renderer) {
-                return SDL_GetError();
-            }
-            let source: str8 = shader_source();
-            // SDL_GPUShaderCreateInfo
-            let info: ptr<u8> = alloc_bytes(56);
-            let info64: ptr<u64> = ptr_from_address<u64>(ptr_address(info));
-            let info32: ptr<u32> = ptr_from_address<u32>(ptr_address(info));
-            info64[0] = u64(len(source));
-            info64[1] = ptr_address(SDL_strdup(source));
-            info64[2] = ptr_address(SDL_strdup("main0"));
-            info32[6] = 16u32; // SDL_GPU_SHADERFORMAT_MSL
-            info32[7] = 1u32;  // SDL_GPU_SHADERSTAGE_FRAGMENT
-            info32[8] = 1u32;  // samplers
-            info32[11] = 1u32; // uniform buffers
-            let shader: ptr<u8> = SDL_CreateGPUShader(SDL_GetGPURendererDevice(self.renderer), info);
-            if Screen::missing(shader) {
-                return SDL_GetError();
-            }
-            // SDL_GPURenderStateCreateInfo: only the shader is set.
-            let create: ptr<u8> = alloc_bytes(64);
-            let create64: ptr<u64> = ptr_from_address<u64>(ptr_address(create));
-            create64[0] = ptr_address(shader);
-            self.state = SDL_CreateGPURenderState(self.renderer, create);
-            // SDL_PIXELFORMAT_ARGB8888, static access
-            self.texture = SDL_CreateTexture(self.renderer, 0x16362004u32, 0, 720, 576);
-            // SDL_PIXELFORMAT_RGBA64_FLOAT, render target
-            self.linear = SDL_CreateTexture(self.renderer, 0x1A204008u32, 2, 720, 720);
-            if Screen::missing(self.state) || Screen::missing(self.texture) || Screen::missing(self.linear) {
-                return SDL_GetError();
-            }
-            SDL_SetTextureBlendMode(self.texture, 0u32);
-            SDL_SetTextureBlendMode(self.linear, 0u32);
-        }
-        self.prepare();
-        return "";
     }
 
     /// @brief Open a window. Returns an error message or "".
     pub fn open_window(self: &mut Self, look: Look, fullscreen: bool) -> str8 {
-        self.look = look;
-        if look.metal {
-            self.prepare();
-            unsafe {
-                let trouble: str8 = mac_open_window(shader_source(), 1124, 864);
-                if len(trouble) > 0 {
-                    return trouble;
-                }
-            }
-            self.set_fast(self.fast);
-            if fullscreen {
-                self.toggle_fullscreen();
-            }
-            return "";
-        }
+        self.prepare(look);
         unsafe {
-            if !SDL_Init(0x20u32) {
-                return SDL_GetError();
-            }
-            // Game controllers are optional.
-            SDL_Init(0x2000u32);
-            // Resizable, high pixel density. The size gives the 4:3 shape of a TV picture.
-            self.window = SDL_CreateWindow("mla500", 1124, 864, 0x2020u64);
-            if Screen::missing(self.window) {
-                return SDL_GetError();
+            // The size gives the 4:3 shape of a TV picture.
+            let problem: str8 = mac_open_window(shader_source(), 1124, 864);
+            if len(problem) > 0 {
+                return problem;
             }
         }
-        let problem: str8 = self.start();
-        if len(problem) > 0 {
-            return problem;
-        }
-        unsafe {
-            if !SDL_SetRenderVSync(self.renderer, 1) {
-                return SDL_GetError();
-            }
-        }
+        self.set_fast(self.fast);
         if fullscreen {
             self.toggle_fullscreen();
         }
@@ -300,101 +162,40 @@ impl Screen {
 
     /// @brief Draw into memory instead of a window. Returns an error message or "".
     pub fn open_offscreen(self: &mut Self, look: Look, width: i32, height: i32) -> str8 {
-        self.look = look;
-        self.window = Screen::null();
-        if look.metal {
-            self.prepare();
-            unsafe {
-                return mac_open_offscreen(shader_source(), width, height);
-            }
-        }
+        self.prepare(look);
         unsafe {
-            if !SDL_Init(0x20u32) {
-                return SDL_GetError();
-            }
+            return mac_open_offscreen(shader_source(), width, height);
         }
-        let problem: str8 = self.start();
-        if len(problem) > 0 {
-            return problem;
-        }
-        unsafe {
-            self.target = SDL_CreateTexture(self.renderer, 0x16362004u32, 2, width, height);
-            if Screen::missing(self.target) || !SDL_SetRenderTarget(self.renderer, self.target) {
-                return SDL_GetError();
-            }
-        }
-        return "";
     }
 
     pub fn close(self: &mut Self) -> void {
         self.open = false;
         unsafe {
-            if self.look.metal {
-                mac_close();
-                return;
-            }
-            SDL_Quit();
+            mac_close();
         }
     }
 
+    /// @brief Choose the 50 or 60 Hz mode. In full screen the display changes its refresh rate if it
+    /// can, so that every Amiga frame lasts for whole refreshes.
     pub fn set_fast(self: &mut Self, fast: bool) -> void {
         self.fast = fast;
-        if self.look.metal {
-            unsafe {
-                mac_set_rate(fast ? 60.0 : 50.0);
-            }
-        }
-        if self.fullscreen && !self.look.metal {
-            self.choose_mode();
-        }
-    }
-
-    // In full screen the display can change its refresh rate, so that every Amiga frame
-    // lasts for whole refreshes. It keeps the desktop's rate if that is good or nothing is.
-    fn choose_mode(self: &mut Self) -> void {
         unsafe {
-            if ptr_address(self.full_mode) == 0u64 {
-                // SDL_DisplayMode: display, format, w, h, density, refresh rate, ...
-                self.full_mode = ptr_from_address<f32>(ptr_address(alloc_bytes(64)));
-            }
-            let display: u32 = SDL_GetDisplayForWindow(self.window);
-            let desktop: ptr<f32> = SDL_GetDesktopDisplayMode(display);
-            let mode: ptr<f32> = self.full_mode;
-            var found: bool = false;
-            if ptr_address(desktop) != 0u64 && Pacer::whole_repeats(f64(desktop[5]), self.fast) == 0 {
-                let size: ptr<i32> = ptr_from_address<i32>(ptr_address(desktop));
-                found = SDL_GetClosestFullscreenDisplayMode(display, size[2], size[3],
-                    self.fast ? f32(60.0) : f32(50.0), true, mode);
-                found = found && Pacer::whole_repeats(f64(mode[5]), self.fast) > 0 && mode[4] >= desktop[4];
-            }
-            SDL_SetWindowFullscreenMode(self.window, found ? mode : ptr_from_address<f32>(0u64));
+            mac_set_rate(fast ? 60.0 : 50.0);
         }
     }
 
     pub fn toggle_fullscreen(self: &mut Self) -> void {
         self.fullscreen = !self.fullscreen;
         self.capture_mouse(self.fullscreen);
-        if self.look.metal {
-            unsafe {
-                mac_toggle_fullscreen();
-            }
-            return;
-        }
-        self.choose_mode();
         unsafe {
-            SDL_SetWindowFullscreen(self.window, self.fullscreen);
+            mac_toggle_fullscreen();
         }
     }
 
     /// @brief Refresh rate of the display the window is on, as reported by the system.
     pub fn refresh_rate(self: &Self) -> f64 {
         unsafe {
-            if self.look.metal {
-                return mac_refresh_rate();
-            }
-            let mode: ptr<f32> = SDL_GetCurrentDisplayMode(SDL_GetDisplayForWindow(self.window));
-            // SDL_DisplayMode.refresh_rate
-            return ptr_address(mode) == 0u64 ? 60.0 : f64(mode[5]);
+            return mac_refresh_rate();
         }
     }
 
@@ -402,21 +203,13 @@ impl Screen {
     /// off screen.
     pub fn visible(self: &Self) -> bool {
         unsafe {
-            if self.look.metal {
-                return mac_visible();
-            }
-            return !Screen::missing(self.window) && (SDL_GetWindowFlags(self.window) & 0x44u64) == 0u64;
+            return mac_visible();
         }
     }
 
     /// @brief Sleep until the monotonic clock reaches `time`.
     pub fn wait_until(self: &Self, time: i64) -> void {
-        let left: i64 = time - monotonic_ns();
-        if left > 0 {
-            unsafe {
-                SDL_DelayNS(u64(left));
-            }
-        }
+        Worker::sleep_until(time);
     }
 
     // ---- input ----
@@ -424,11 +217,7 @@ impl Screen {
     fn capture_mouse(self: &mut Self, on: bool) -> void {
         self.captured = on;
         unsafe {
-            if self.look.metal {
-                mac_capture_mouse(on);
-                return;
-            }
-            SDL_SetWindowRelativeMouseMode(self.window, on);
+            mac_capture_mouse(on);
         }
     }
 
@@ -543,35 +332,13 @@ impl Screen {
         input.coming_y += dy;
     }
 
-    fn read_gamepad(self: &Self) -> u32 {
-        if Screen::missing(self.gamepad) {
-            return 0u32;
-        }
-        unsafe {
-            let x: i16 = SDL_GetGamepadAxis(self.gamepad, 0);
-            let y: i16 = SDL_GetGamepadAxis(self.gamepad, 1);
-            return (SDL_GetGamepadButton(self.gamepad, 11) || y < -16000i16 ? 1u32 : 0u32)
-                | (SDL_GetGamepadButton(self.gamepad, 12) || y > 16000i16 ? 2u32 : 0u32)
-                | (SDL_GetGamepadButton(self.gamepad, 13) || x < -16000i16 ? 4u32 : 0u32)
-                | (SDL_GetGamepadButton(self.gamepad, 14) || x > 16000i16 ? 8u32 : 0u32)
-                | (SDL_GetGamepadButton(self.gamepad, 0) ? 16u32 : 0u32)
-                | (SDL_GetGamepadButton(self.gamepad, 1) ? 32u32 : 0u32);
-        }
-    }
-
-    fn next_event(self: &Self) -> bool {
-        unsafe {
-            return self.look.metal ? mac_next_event(self.event) : SDL_PollEvent(self.event);
-        }
-    }
-
     /// @brief Handle window events and pass keys, mouse and joystick on to the machine.
     pub fn poll(self: &mut Self, input: &mut Input) -> void {
         unsafe {
             let words: ptr<u32> = ptr_from_address<u32>(ptr_address(self.event));
             let numbers: ptr<f32> = ptr_from_address<f32>(ptr_address(self.event));
             let longs: ptr<u64> = ptr_from_address<u64>(ptr_address(self.event));
-            while self.next_event() {
+            while mac_next_event(self.event) {
                 switch words[0] {
                     case 0x100u32: { self.open = false; }
                     case 0x210u32: { self.open = false; }
@@ -585,30 +352,17 @@ impl Screen {
                     }
                     case 0x401u32: { self.mouse_button(&mut input, true); }
                     case 0x402u32: { self.mouse_button(&mut input, false); }
-                    case 0x653u32: {
-                        if Screen::missing(self.gamepad) {
-                            self.gamepad = SDL_OpenGamepad(words[4]);
-                        }
-                    }
-                    case 0x654u32: {
-                        if !Screen::missing(self.gamepad) && !SDL_GamepadConnected(self.gamepad) {
-                            SDL_CloseGamepad(self.gamepad);
-                            self.gamepad = Screen::null();
-                        }
-                    }
                     case 0x1000u32: { self.dropped = strdup(ptr_from_address<u8>(longs[5])); }
                     default: { words[0] = 0u32; }
                 }
             }
         }
-        if self.look.metal {
-            // The green button of the window changes it too.
-            unsafe {
-                self.fullscreen = mac_fullscreen();
-            }
-        }
         self.move_mouse(&mut input);
-        input.host_stick = self.key_stick | self.read_gamepad();
+        unsafe {
+            // The green button of the window changes it too.
+            self.fullscreen = mac_fullscreen();
+            input.host_stick = self.key_stick | mac_stick();
+        }
     }
 
     /// @brief Take the picture the machine has just finished.
@@ -616,13 +370,8 @@ impl Screen {
         self.newest = 1 - self.newest;
         self.laced = chips.shown_laced;
         self.long_field = chips.shown_long;
-        var rect: fixedarray<i32, 4> = [0, self.newest * 288, 720, 288];
         unsafe {
-            if self.look.metal {
-                mac_upload(chips.shown, self.newest);
-                return;
-            }
-            SDL_UpdateTexture(self.texture, &mut rect[0], chips.shown, 720 * 4);
+            mac_upload(chips.shown, self.newest);
         }
     }
 
@@ -631,11 +380,7 @@ impl Screen {
         var w: i32 = 0;
         var h: i32 = 0;
         unsafe {
-            if self.look.metal {
-                mac_output_size(&mut w, &mut h);
-            } else {
-                SDL_GetCurrentRenderOutputSize(self.renderer, &mut w, &mut h);
-            }
+            mac_output_size(&mut w, &mut h);
             // A TV shows 52 microseconds of each line, 737.8 pixels, in a 4:3 picture.
             let shape: f32 = f32(4.0 / 3.0 * 720.0 / 737.8);
             var width: f32 = f32(w);
@@ -645,8 +390,6 @@ impl Screen {
             } else {
                 height = width / shape;
             }
-            var rect: fixedarray<f32, 4> = [(f32(w) - width) / f32(2.0), (f32(h) - height) / f32(2.0),
-                                            width, height];
             let u: ptr<f32> = self.uniforms;
             u[0] = width;
             u[1] = height;
@@ -662,42 +405,19 @@ impl Screen {
             u[11] = self.look.glow;
             u[12] = self.look.softness;
             u[13] = self.look.vignette;
-            u[14] = f32(1.0);
-            if self.look.metal {
-                mac_draw(u);
-                return;
-            }
-            var whole: fixedarray<f32, 4> = [f32(0.0), f32(0.0), f32(720.0), f32(720.0)];
-            SDL_SetRenderTarget(self.renderer, self.linear);
-            SDL_SetGPURenderStateFragmentUniforms(self.state, 0u32, u, 64u32);
-            SDL_SetGPURenderState(self.renderer, self.state);
-            SDL_RenderTexture(self.renderer, self.texture, Screen::null(), &mut whole[0]);
-            SDL_SetGPURenderState(self.renderer, Screen::null());
-            // Back to the window, or to the picture drawn off screen. This also starts the pass.
-            SDL_SetRenderTarget(self.renderer, self.target);
-            u[14] = f32(0.0);
-            SDL_SetRenderDrawColor(self.renderer, 0u8, 0u8, 0u8, 255u8);
-            SDL_RenderClear(self.renderer);
-            SDL_SetGPURenderStateFragmentUniforms(self.state, 0u32, u, 64u32);
-            SDL_SetGPURenderState(self.renderer, self.state);
-            SDL_RenderTexture(self.renderer, self.linear, Screen::null(), &mut rect[0]);
-            SDL_SetGPURenderState(self.renderer, Screen::null());
+            mac_draw(u);
         }
     }
 
     /// @brief Show what was drawn. Waits for the display refresh.
     pub fn present(self: &mut Self) -> void {
         unsafe {
-            if self.look.metal {
-                mac_present();
-                return;
-            }
-            SDL_RenderPresent(self.renderer);
+            mac_present();
         }
     }
 
     /// @brief Queue an event as if it came from the system, for tests. `at` is a 32-bit
-    /// word of the SDL event structure.
+    /// word of the event.
     pub fn push_event(self: &mut Self, kind: u32, at: i64, value: u32, modifiers: u32) -> void {
         unsafe {
             let event: ptr<u8> = alloc_bytes(128);
@@ -707,40 +427,21 @@ impl Screen {
             if modifiers != 0u32 {
                 words[8] = modifiers;
             }
-            if self.look.metal {
-                mac_push_event(event);
-                return;
-            }
-            SDL_PushEvent(event);
+            mac_push_event(event);
         }
     }
 
     /// @brief Colour (RRGGBB) of a pixel that was drawn.
     pub fn pixel(self: &Self, x: i32, y: i32) -> u32 {
-        var part: fixedarray<u8, 4> = {};
         unsafe {
-            if self.look.metal {
-                return mac_pixel(x, y);
-            }
-            let surface: ptr<u8> = SDL_RenderReadPixels(self.renderer, Screen::null());
-            SDL_ReadSurfacePixel(surface, x, y, &mut part[0], &mut part[1], &mut part[2], &mut part[3]);
-            SDL_DestroySurface(surface);
+            return mac_pixel(x, y);
         }
-        return (u32(part[0]) << 16) | (u32(part[1]) << 8) | u32(part[2]);
     }
 
     /// @brief Write what was drawn to a PNG file. Returns an error message or "".
     pub fn save(self: &mut Self, path: str8) -> str8 {
         unsafe {
-            if self.look.metal {
-                return mac_save(path);
-            }
-            let surface: ptr<u8> = SDL_RenderReadPixels(self.renderer, Screen::null());
-            if Screen::missing(surface) || !SDL_SavePNG(surface, path) {
-                return SDL_GetError();
-            }
-            SDL_DestroySurface(surface);
+            return mac_save(path);
         }
-        return "";
     }
 }

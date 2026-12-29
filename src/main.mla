@@ -137,7 +137,6 @@ fn main(argc: i32, args: list<str8>) -> i32 {
     ap.option("blend", "", "Mix neighbouring frames when the display rate does not fit: on, off or auto (only below 100 Hz)", "auto");
     ap.flag("true-pitch", "", "With --sync 60, keep the pitch of the sound. Long samples get cut short");
     ap.flag("fullscreen", "", "Start in full screen");
-    ap.flag("metal", "", "Try the new window, made with Apple's frameworks instead of SDL. No game controllers yet");
     ap.option("filter", "", "smooth (rounded edges), crt (tube TV), sharp or raw", "smooth");
     ap.option("scanlines", "", "crt: dark gaps between lines, 0-100", "60");
     ap.option("curvature", "", "crt: bulge of the glass, 0-100", "30");
@@ -195,7 +194,6 @@ fn main(argc: i32, args: list<str8>) -> i32 {
     options.set("brightness", r.get("brightness"), "50 to 200");
     options.set("mouse-speed", r.get("mouse-speed"), "10 to 400");
     options.look.arrows = r.flag("arrows");
-    options.look.metal = r.flag("metal");
     let sync: i64 = sync_mode(r.get("sync"));
     if sync < 0 && len(options.problem) == 0 {
         options.problem = "--sync must be 50 or 60";

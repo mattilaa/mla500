@@ -51,7 +51,7 @@ only=$1/only_documents.sh
 save clean
 base=$(git rev-parse HEAD)
 ! "$only" "$base" || fail "no change"
-mkdir -p .agents/skills/x licenses && echo a | tee README.md release-notes/v1.0.0.md .agents/skills/x/SKILL.md licenses/SDL.txt > /dev/null
+mkdir -p .agents/skills/x licenses && echo a | tee README.md release-notes/v1.0.0.md .agents/skills/x/SKILL.md licenses/mlang.txt > /dev/null
 save documents
 "$only" "$base" || fail "only documents"
 mkdir -p tests
