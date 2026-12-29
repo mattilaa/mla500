@@ -688,6 +688,9 @@ impl Custom {
             case 0x014u32: { return 0u32; } // POT1DAT
             case 0x016u32: { return self.input.buttons(); } // POTGOR
             case 0x010u32: { return u32(self.regs[0x09E / 2]); } // ADKCONR
+            // SERDATR: nothing received, ready to send, and an idle line. After a crash Kickstart looks
+            // for a DEL (7F) here, and shows the Guru Meditation only if there is none.
+            case 0x018u32: { return 0x3800u32; }
             case 0x01Au32: { return self.disk.read_byte(self.disk_enabled()); } // DSKBYTR
             case 0x01Cu32: { return self.intena; } // INTENAR
             case 0x01Eu32: { return self.intreq; } // INTREQR

@@ -337,6 +337,16 @@ fn test_cia_access_follows_the_e_clock() -> void {
 // ---- whole machine ----
 
 #[test]
+fn test_serial_port_is_idle() -> void {
+    var b: Bus = machine();
+    // Kickstart takes 7F in the low byte for a DEL key, and starts its debugger after a crash.
+    let value: u32 = b.peek16(0xDFF018u32);
+    same(0u32, value & 0x7Fu32);
+    // No overrun and nothing received; both transmit buffers empty and the line high.
+    same(0x3800u32, value);
+}
+
+#[test]
 fn test_vertical_blank_interrupt_counts_frames() -> void {
     // Boot from ROM, install a level 3 handler and count ten frames in D7.
     let rom: list<i32> = [0x0004, 0x0000, 0x00F8, 0x0010, 0, 0, 0, 0,
