@@ -251,6 +251,8 @@ builds and tests every pull request and `main`.
   sprites; floppy drive; input devices
 - `src/m68k/`: 68000 state and exceptions, addressing modes, arithmetic, decoding
 - `src/video/`: window, Metal filter shader and frame pacing
+- `src/mac/`: the window with Apple's frameworks, in Objective-C with a C interface. `--metal` tries it
+  instead of SDL; it cannot read game controllers yet
 - `src/audio/`: the four-channel processor and the sound output
 - `src/control/`: commands, and the socket between the two programs
 - `src/main.mla`, `src/emulator.mla`: `mla500` options and main loop; `src/cli.mla`: `mla500cli`

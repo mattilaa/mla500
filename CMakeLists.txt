@@ -27,9 +27,25 @@ set(MLA500_MLANG "${CMAKE_COMMAND}" -E env "MLANG_MODULE_PATH=${MLA500_SRC}"
     "${MLANG_EXECUTABLE}" -Wno-unwrap -Wno-colon-if)
 set(MLA500_DATABASES)
 
+# mlang cannot call Objective-C, so the window with Apple's frameworks has a C interface.
+set(MLA500_WINDOW "${CMAKE_BINARY_DIR}/libmla500window.a")
+add_custom_command(
+    OUTPUT "${MLA500_WINDOW}"
+    COMMAND xcrun clang -c -O2 -fobjc-arc -Wall -Wextra -Wno-unused-parameter -Werror
+        -mmacosx-version-min=26.0 -o window.o "${MLA500_SRC}/mac/window.m"
+    COMMAND "${CMAKE_COMMAND}" -E rm -f "${MLA500_WINDOW}"
+    COMMAND xcrun ar -rcs "${MLA500_WINDOW}" window.o
+    DEPENDS "${MLA500_SRC}/mac/window.m"
+    WORKING_DIRECTORY "${CMAKE_BINARY_DIR}"
+    COMMENT "Compiling the window"
+    VERBATIM)
+add_custom_target(window ALL DEPENDS "${MLA500_WINDOW}")
+
 # For programs that open a window.
 set(MLA500_SDL_FLAGS -L "${SDL_LIBRARY_DIR}" -l SDL3
-    "-Wl,-rpath,${SDL_LIBRARY_DIR}")
+    "-Wl,-rpath,${SDL_LIBRARY_DIR}" -L "${CMAKE_BINARY_DIR}" -l mla500window
+    -Wl,-framework,Cocoa -Wl,-framework,Carbon -Wl,-framework,Metal -Wl,-framework,QuartzCore
+    -Wl,-framework,ImageIO)
 
 # mla500_program(<name> <entry.mla> [flags...]) builds ${CMAKE_BINARY_DIR}/<name>.
 function(mla500_program name entry)
@@ -40,7 +56,7 @@ function(mla500_program name entry)
         OUTPUT "${output}" "${workdir}/mlang_commands.json"
         # mlang links every program to Homebrew's OpenSSL, which none of them uses.
         COMMAND ${MLA500_MLANG} -O2 -Wl,-dead_strip_dylibs ${ARGN} -o "${output}" "${entry}"
-        DEPENDS mlang sdl "${MLANG_EXECUTABLE}" "${entry}" ${MLA500_SOURCES}
+        DEPENDS mlang sdl window "${MLA500_WINDOW}" "${MLANG_EXECUTABLE}" "${entry}" ${MLA500_SOURCES}
         WORKING_DIRECTORY "${workdir}"
         COMMENT "Compiling ${name}"
         VERBATIM)

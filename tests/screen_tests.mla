@@ -1,7 +1,9 @@
 /// \file screen_tests.mla
-/// \brief Display filters, drawn off screen by the GPU. Prints "no GPU" where there is none.
+/// \brief Display filters, drawn off screen by the GPU, with SDL or if MLA500_TEST_METAL is set
+/// with Apple's frameworks. Prints "no GPU" where there is none.
 
 mod std::testing;
+mod std::env;
 mod std::strbuf;
 mod amiga::sys;
 mod amiga::custom;
@@ -10,6 +12,7 @@ mod video::keys;
 mod video::shader;
 mod video::screen;
 use std::testing::*;
+use std::env::env_var;
 use std::strbuf::len;
 use amiga::sys::*;
 use amiga::custom::*;
@@ -46,7 +49,9 @@ fn look(filter: i32) -> Look {
 // 1499 x 1152 has the shape of the picture: 2.083 x 4 display pixels per Amiga pixel.
 fn opened(l: Look) -> Screen {
     var s: Screen {};
-    let problem: str8 = s.open_offscreen(l, 1499, 1152);
+    var used: Look = l;
+    used.metal = len(env_var("MLA500_TEST_METAL")) > 0;
+    let problem: str8 = s.open_offscreen(used, 1499, 1152);
     if len(problem) > 0 {
         println!("no GPU: {}", problem);
         s.open = false;

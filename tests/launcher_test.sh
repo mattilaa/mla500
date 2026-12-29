@@ -7,7 +7,7 @@ fail() { echo "FAILED: $*"; failed=1; }
 count=0
 while read -r name line; do
     name=${name#--}
-    case $name in help|version|list-audio-devices|make-preset) continue ;; esac
+    case $name in help|version|list-audio-devices|make-preset|metal) continue ;; esac
     count=$((count + 1))
     row=$(grep -F "(\"$name\"," "$settings") || { fail "--$name is not in the launcher"; continue; }
     if [[ $line =~ \[default:\ ([^]]*)\] ]]; then
