@@ -92,6 +92,39 @@ fn test_copper_splits_the_background() -> void {
     expect_true(x > (0x80 - 0x41) * 4 && x < (0x90 - 0x41) * 4);
 }
 
+// The first pixel after `from` in line 64 hex that has another colour.
+fn change_after(b: &Bus, from: i64) -> i64 {
+    var x: i64 = from;
+    let color: u32 = pixel(&b, from, 0x64 - 0x2C);
+    while x < 640 && pixel(&b, x, 0x64 - 0x2C) == color {
+        x += 1;
+    }
+    return x;
+}
+
+#[test]
+fn test_copper_wakes_up_in_one_cycle() -> void {
+    var b: Bus = machine();
+    // Blue from clock 40 hex, red again from D0, in line 64.
+    words(&mut b, 0x1000u32, [0x0180, 0x0F00, 0x6441, 0xFFFE, 0x0180, 0x000F,
+                              0x64D1, 0xFFFE, 0x0180, 0x0F00, 0xFFFF, 0xFFFE]);
+    reg(&mut b, 0x096u32, 0x8280u32);
+    frames(&mut b, 2);
+    // One cycle to wake up and two for the MOVE: its second word is read four clocks later.
+    // The window begins 258 pixels after clock 0, and a clock has four.
+    expect_eq_i64((0x40 + 4) * 4 - 258, change_after(&b, 0));
+    expect_eq_i64((0xD0 + 4) * 4 - 258, change_after(&b, 100));
+    // Six bitplanes leave every fourth clock. Shadow of the Beast hides these changes behind the
+    // edges of its window, at clocks 72 and 216.
+    reg(&mut b, 0x100u32, 0x6600u32);
+    reg(&mut b, 0x092u32, 0x0038u32);
+    reg(&mut b, 0x094u32, 0x00D0u32);
+    reg(&mut b, 0x096u32, 0x8380u32);
+    frames(&mut b, 2);
+    expect_eq_i64(72 * 4 - 258, change_after(&b, 0));
+    expect_eq_i64(216 * 4 - 258, change_after(&b, 100));
+}
+
 #[test]
 fn test_copper_waits_past_line_255() -> void {
     var b: Bus = machine();
