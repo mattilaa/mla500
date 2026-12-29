@@ -27,25 +27,26 @@ set(MLA500_MLANG "${CMAKE_COMMAND}" -E env "MLANG_MODULE_PATH=${MLA500_SRC}"
     "${MLANG_EXECUTABLE}" -Wno-unwrap -Wno-colon-if)
 set(MLA500_DATABASES)
 
-# mlang cannot call Objective-C, so the window with Apple's frameworks has a C interface.
+# mlang cannot call Swift methods, so the window with Apple's frameworks offers C functions. Swift's
+# own libraries are a part of macOS.
 set(MLA500_WINDOW "${CMAKE_BINARY_DIR}/libmla500window.a")
 add_custom_command(
     OUTPUT "${MLA500_WINDOW}"
-    COMMAND xcrun clang -c -O2 -fobjc-arc -Wall -Wextra -Wno-unused-parameter -Werror
-        -mmacosx-version-min=26.0 -o window.o "${MLA500_SRC}/mac/window.m"
-    COMMAND "${CMAKE_COMMAND}" -E rm -f "${MLA500_WINDOW}"
-    COMMAND xcrun ar -rcs "${MLA500_WINDOW}" window.o
-    DEPENDS "${MLA500_SRC}/mac/window.m"
+    COMMAND xcrun swiftc -emit-library -static -O -swift-version 5 -default-isolation MainActor
+        -warnings-as-errors -parse-as-library -module-name mla500window -target arm64-apple-macosx26.0
+        -o "${MLA500_WINDOW}" "${MLA500_SRC}/mac/window.swift"
+    DEPENDS "${MLA500_SRC}/mac/window.swift"
     WORKING_DIRECTORY "${CMAKE_BINARY_DIR}"
     COMMENT "Compiling the window"
     VERBATIM)
+execute_process(COMMAND xcrun --sdk macosx --show-sdk-path OUTPUT_VARIABLE MLA500_SDK
+    OUTPUT_STRIP_TRAILING_WHITESPACE COMMAND_ERROR_IS_FATAL ANY)
 add_custom_target(window ALL DEPENDS "${MLA500_WINDOW}")
 
 # For programs that open a window.
 set(MLA500_SDL_FLAGS -L "${SDL_LIBRARY_DIR}" -l SDL3
     "-Wl,-rpath,${SDL_LIBRARY_DIR}" -L "${CMAKE_BINARY_DIR}" -l mla500window
-    -Wl,-framework,Cocoa -Wl,-framework,Carbon -Wl,-framework,Metal -Wl,-framework,QuartzCore
-    -Wl,-framework,ImageIO)
+    -L "${MLA500_SDK}/usr/lib/swift")
 
 # mla500_program(<name> <entry.mla> [flags...]) builds ${CMAKE_BINARY_DIR}/<name>.
 function(mla500_program name entry)

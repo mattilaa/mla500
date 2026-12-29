@@ -66,7 +66,7 @@ extern fn SDL_SavePNG(surface: ptr<u8>, path: str8) -> bool;
 extern fn SDL_ReadSurfacePixel(surface: ptr<u8>, x: i32, y: i32, r: ptr<u8>, g: ptr<u8>, b: ptr<u8>, a: ptr<u8>) -> bool;
 extern fn SDL_DestroySurface(surface: ptr<u8>) -> void;
 
-// The same with Apple's frameworks, in src/mac/window.m.
+// The same with Apple's frameworks, in src/mac/window.swift.
 extern fn mac_open_window(shader: str8, w: i32, h: i32) -> str8;
 extern fn mac_open_offscreen(shader: str8, w: i32, h: i32) -> str8;
 extern fn mac_close() -> void;
