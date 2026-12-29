@@ -45,6 +45,7 @@ build/mla500 --help                 # all options
 
 Kickstart is copyrighted and not included: supply your own 256 KB or 512 KB image. Git
 ignores `roms/` and `adfs/`. Many games need the memory expansion; `--no-slow-ram` leaves it out.
+Note: You can google them very easily..
 
 Games on several disks ask for the next one. Change it then, and not while a game loads: many run
 whatever they read, and crash with the wrong disk. After a crash the window stays open, and left
